@@ -414,7 +414,21 @@ def test_ngram_adapter_reports_scored_tokens_and_seed():
     assert score.perplexity == pytest.approx(520.7238, abs=1e-3)
     assert score.tokens == 3487
     assert lm.seed == 7
-    assert lm.report_notes() == []
+    assert lm.report_notes() == [
+        "ngram baseline: bundled add-1 bigram LM (stdlib-only, deterministic)"
+    ]
+
+
+def test_demo_note_comes_from_the_backend_seam(monkeypatch, capsys):
+    """The bundled-bigram note is an adapter fact, not a CLI special case:
+    swapping NgramLM.report_notes() changes what the demo reports, and the CLI
+    must not inject its own hardcoded line on top of the seam."""
+    from pocket_eval.cli import main
+
+    monkeypatch.setattr(NgramLM, "report_notes", lambda self: ["seam note"])
+    assert main(["demo", "--format", "json"]) == 0
+    notes = json.loads(capsys.readouterr().out)["notes"]
+    assert notes == ["seam note"]
 
 
 def test_random_adapter_exposes_seed_note_and_no_corpus_score():
