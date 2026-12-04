@@ -103,8 +103,6 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "demo":
             items = load_qa_bench()
             report = run_eval("ngram", None, args.seed, corpus, items, with_ppl=True)
-            if report.corpus_ppl:
-                report.notes.insert(0, "ngram baseline: bundled add-1 bigram LM (stdlib-only, deterministic)")
             if args.format == "json":
                 from .report import render_json
 

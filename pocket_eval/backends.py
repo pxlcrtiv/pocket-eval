@@ -117,7 +117,12 @@ class NgramLM:
         return self.score_corpus(corpus).perplexity
 
     def report_notes(self) -> list[str]:
-        return []
+        """Adapter-specific lines a report should carry.
+
+        The bundled-bigram baseline is a property of this adapter, so its
+        note lives here rather than in the CLI that happens to run it.
+        """
+        return ["ngram baseline: bundled add-1 bigram LM (stdlib-only, deterministic)"]
 
 
 class RandomBaseline:
