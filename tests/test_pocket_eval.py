@@ -7,8 +7,7 @@ import math
 
 import pytest
 
-from pocket_eval.backends import NgramLM, RandomBaseline, load_corpus, token_stats
-from pocket_eval.cli import DATA_DIR, load_qa_bench
+from pocket_eval.backends import NgramLM, RandomBaseline
 from pocket_eval.core import (
     PerplexityError,
     QaItem,
@@ -16,8 +15,9 @@ from pocket_eval.core import (
     perplexity_from_logprobs,
     tokenize,
 )
+from pocket_eval.dataset import load_corpus, load_qa_bench, token_stats
 
-CORPUS = load_corpus(DATA_DIR)
+CORPUS = load_corpus()
 LM = NgramLM(CORPUS)  # module-level so golden tests share one deterministic model
 ITEMS = load_qa_bench()
 
@@ -35,6 +35,11 @@ def test_tokenize_empty_and_punct():
 def test_corpus_stats_golden():
     stats = token_stats(CORPUS)
     assert stats == {"docs": 15, "tokens": 3487, "vocab": 1183}
+
+
+def test_load_corpus_rejects_an_empty_data_dir(tmp_path):
+    with pytest.raises(FileNotFoundError):
+        load_corpus(tmp_path)
 
 
 def test_qa_bench_schema():
