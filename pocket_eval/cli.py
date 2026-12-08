@@ -5,23 +5,14 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-from pathlib import Path
 
 from . import __version__
-from .backends import load_corpus, make_backend, token_stats
-from .core import QaItem
+from .backends import make_backend
+from .dataset import load_corpus, load_qa_bench, token_stats
 from .eval_loop import run_eval
 
-DATA_DIR = Path(__file__).resolve().parent / "data"
 BACKENDS = ("ngram", "random", "huggingface")
 EXIT_OK, EXIT_NO_BACKEND, EXIT_ERROR = 0, 2, 1
-
-
-def load_qa_bench() -> list[QaItem]:
-    bench_path = DATA_DIR / "bench" / "qa_mini.json"
-    raw = json.loads(bench_path.read_text(encoding="utf-8"))
-    return [QaItem.from_dict(d) for d in raw["questions"]]
-
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -55,7 +46,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    corpus = load_corpus(DATA_DIR)
+    corpus = load_corpus()
     try:
         if args.command == "corpus":
             stats = token_stats(corpus)

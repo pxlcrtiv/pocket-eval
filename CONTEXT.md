@@ -12,6 +12,8 @@ See parent CONTEXT.md for shared domain terms.
 See `docs/adr/`.
 
 ## Hot Spots
-- `pocket_eval/cli.py` — `run_eval` / `main`: CLI argument parsing and report dispatch
+- `pocket_eval/cli.py` — `main`: CLI argument parsing and command dispatch
+- `pocket_eval/eval_loop.py` — `run_eval`: the QA / perplexity loop behind the `Backend` seam
 - `pocket_eval/backends.py` — backend implementations + `make_backend` factory
+- `pocket_eval/dataset.py` — bundled corpus / benchmark loading + corpus statistics
 - `pocket_eval/core.py` — eval math + the `Backend` protocol

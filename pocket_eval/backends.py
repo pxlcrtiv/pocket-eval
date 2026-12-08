@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import math
 import random
-from pathlib import Path
 
 from .core import Backend, CorpusScore, PerplexityError, average_logprob, tokenize
 
@@ -273,26 +272,6 @@ class HFModel:
 
     def report_notes(self) -> list[str]:
         return []
-
-
-def load_corpus(data_dir: Path) -> list[str]:
-    """Read bundled corpus markdown docs in stable filename order."""
-    corpus_dir = data_dir / "corpus"
-    docs = sorted(corpus_dir.glob("*.md"))
-    if not docs:
-        raise FileNotFoundError(f"no corpus docs under {corpus_dir}")
-    return [d.read_text(encoding="utf-8") for d in docs]
-
-
-def token_stats(corpus_docs: list[str]) -> dict:
-    """Deterministic corpus statistics for the report."""
-    n_tokens = 0
-    vocab: set[str] = set()
-    for doc in corpus_docs:
-        toks = tokenize(doc)
-        n_tokens += len(toks)
-        vocab.update(toks)
-    return {"docs": len(corpus_docs), "tokens": n_tokens, "vocab": len(vocab)}
 
 
 def make_ngram(corpus_docs: list[str], seed: int | None = None) -> NgramLM:
