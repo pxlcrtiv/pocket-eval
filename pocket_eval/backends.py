@@ -78,11 +78,17 @@ class NgramLM:
         m = self.mean_logprob(toks)
         return math.exp(-m)
 
-    def score_continuation(self, q_tokens: list[str], opt_tokens: list[str]) -> float:
-        """Conditional continuation score: mean log-prob of the question+option
-        sequence minus the question alone — i.e. log P(option | question).
-        Deterministic; ranks options by how much the option tokens change the
-        probability of the prompt, which counteracts option-length bias."""
+    def score_continuation(self, question: str, option: str) -> float:
+        """Length-normalized continuation gain for raw text.
+
+        ``mean log P(question + option) - mean log P(question)``: a difference
+        of means, explicitly not log P(option | question) and not a
+        probability. Dividing by length counteracts the bias toward short
+        options. The raw strings are tokenized once here, so this adapter
+        owns its tokenizer and the selector passes no token lists.
+        """
+        q_tokens = tokenize(question)
+        opt_tokens = tokenize(option)
         if not opt_tokens:
             return -math.inf
         if not q_tokens:
@@ -155,6 +161,62 @@ class RandomBaseline:
         return ["random baseline: uniform chance floor (seeded, deterministic)"]
 
 
+def _require_torch():
+    """Import torch, or raise the optional-dependency error callers expect."""
+    try:
+        import torch
+    except ImportError as exc:  # pragma: no cover - environment-dependent
+        raise RuntimeError(
+            "The 'huggingface' backend needs optional dependencies: "
+            "pip install 'pocket-eval[hf]' (installs transformers + torch)"
+        ) from exc
+    return torch
+
+
+def mean_logprob_from_logits(logits: list[list[float]], ids: list[int]) -> float:
+    """Mean per-token log-probability of ``ids`` under causal ``logits``.
+
+    Position ``i`` of ``logits`` predicts token ``i + 1``, so the mean covers
+    ``len(ids) - 1`` transitions — the same denominator a causal LM loss uses.
+    Raises ``PerplexityError`` when there is nothing to score.
+    """
+    if len(ids) < 2:
+        raise PerplexityError("cannot score a sequence shorter than two tokens")
+    if len(logits) != len(ids) - 1:
+        raise ValueError(f"expected {len(ids) - 1} logit rows, got {len(logits)}")
+    total = 0.0
+    for i, token_id in enumerate(ids[1:]):
+        row = logits[i]
+        if not 0 <= token_id < len(row):
+            raise PerplexityError(
+                f"token id {token_id} out of range for vocabulary size {len(row)}"
+            )
+        row_max = max(row)
+        log_z = row_max + math.log(math.fsum(math.exp(v - row_max) for v in row))
+        logp = row[token_id] - log_z
+        if not math.isfinite(logp):
+            raise PerplexityError(f"non-finite log-probability for token {token_id} at position {i}")
+        total += logp
+    return total / (len(ids) - 1)
+
+
+def masked_labels(input_ids: list[list[int]], attention_mask: list[list[int]]) -> list[list[int]]:
+    """HF labels with ``-100`` on padded positions (the CrossEntropy ignore index)."""
+    return [
+        [token if keep else -100 for token, keep in zip(ids, row)]
+        for ids, row in zip(input_ids, attention_mask)
+    ]
+
+
+def shifted_token_count(labels: list[list[int]]) -> int:
+    """Non-ignored positions in the causal shift: the loss denominator.
+
+    The first position of each sequence is dropped by the shift and pad
+    positions are ignored, so this is the count the model's loss averages over.
+    """
+    return sum(1 for row in labels for token in row[1:] if token != -100)
+
+
 class HFModel:
     """Optional Hugging Face causal-LM backend (CPU, keyless, small models).
 
@@ -194,62 +256,84 @@ class HFModel:
                 f"failed to load model {self.model_id!r} (offline? wrong id?): {exc}"
             ) from exc
 
+    def _encode(self, text: str) -> list[int]:
+        """Tokenize one raw string (the tokenizer edge).
+
+        Returns plain ids so the scoring math stays free of tensor types; a
+        single string is encoded as one row, matching the tokenizer's batch-of-one
+        output.
+        """
+        enc = self._tok(text)["input_ids"]
+        first = enc[0] if enc and isinstance(enc[0], (list, tuple)) else enc
+        return [int(token) for token in first]
+
+    def _logits(self, ids: list[int]) -> list[list[float]]:
+        """Model logits for one token-id sequence (the model edge)."""
+        torch = _require_torch()
+        with torch.no_grad():
+            out = self._model(torch.tensor([ids]))
+        # causal shift: row i predicts token i + 1, so the last row is unused
+        return out.logits[0, :-1, :].tolist()
+
+    def _model_loss(
+        self,
+        input_ids: list[list[int]],
+        attention_mask: list[list[int]],
+        labels: list[list[int]],
+    ) -> float:
+        """The model's cross-entropy loss over the given labels (torch edge)."""
+        torch = _require_torch()
+        with torch.no_grad():
+            out = self._model(
+                input_ids=torch.tensor(input_ids),
+                attention_mask=torch.tensor(attention_mask),
+                labels=torch.tensor(labels),
+            )
+        return float(out.loss.item())
+
     def corpus_perplexity(self, corpus_docs: list[str]) -> tuple[float, int]:
-        """Corpus perplexity via the model's own cross-entropy loss."""
+        """Corpus perplexity via the model's own cross-entropy loss.
+
+        Padding is masked in the labels and excluded from the returned token
+        count, so the count is exactly the loss denominator: the causal shift
+        drops the first position of each sequence and pad positions are
+        ignored by the loss.
+        """
         self._load()
-        try:
-            import torch
-        except ImportError as exc:  # pragma: no cover - environment-dependent
-            raise RuntimeError(
-                "The 'huggingface' backend needs optional dependencies: "
-                "pip install 'pocket-eval[hf]' (installs transformers + torch)"
-            ) from exc
         tok = self._tok
         if tok.pad_token is None:
             tok.pad_token = tok.eos_token
         enc = tok(
             corpus_docs,
-            return_tensors="pt",
             truncation=True,
             max_length=self.max_length,
             padding=True,
         )
-        with torch.no_grad():
-            out = self._model(**enc, labels=enc["input_ids"])
-        loss = float(out.loss.item())
-        total_tokens = int((enc["attention_mask"].sum()).item())
-        if loss <= 0 or total_tokens == 0:
+        input_ids = [[int(token) for token in row] for row in enc["input_ids"]]
+        attention_mask = [[int(mask) for mask in row] for row in enc["attention_mask"]]
+        labels = masked_labels(input_ids, attention_mask)
+        total_tokens = shifted_token_count(labels)
+        if total_tokens == 0:
+            raise PerplexityError("corpus contains no scoreable tokens")
+        loss = self._model_loss(input_ids, attention_mask, labels)
+        if loss <= 0:
             raise PerplexityError("model returned a non-positive loss; cannot compute perplexity")
         return math.exp(loss), total_tokens
 
-    def score_continuation(self, q_tokens: list[str], opt_tokens: list[str]) -> float:
-        """log P(option | question): mean log-prob of the full sequence minus
-        the question prefix (standard continuation scoring)."""
+    def score_continuation(self, question: str, option: str) -> float:
+        """Length-normalized continuation gain for raw text.
+
+        ``mean log P(question + option) - mean log P(question)`` — a difference
+        of means, explicitly not log P(option | question) and not a probability.
+        The raw strings are tokenized once each, so the HF tokenizer owns its
+        own input type and no token list is re-joined and re-tokenized.
+        """
         self._load()
-        try:
-            import torch
-        except ImportError as exc:  # pragma: no cover - environment-dependent
-            raise RuntimeError(
-                "The 'huggingface' backend needs optional dependencies: "
-                "pip install 'pocket-eval[hf]' (installs transformers + torch)"
-            ) from exc
-        tok = self._tok
-        q_text = " ".join(q_tokens)
-        full_text = q_text + " " + " ".join(opt_tokens)
-
-        def seq_logprob(text: str) -> float:
-            ids = tok(text, return_tensors="pt")["input_ids"]
-            if ids.numel() == 0:
-                return -math.inf
-            with torch.no_grad():
-                logits = self._model(ids).logits[0, :-1, :]
-            logp = torch.log_softmax(logits.float(), dim=-1)
-            chosen = logp[torch.arange(ids.numel() - 1), ids[0][1:]]
-            return float(chosen.mean().item())
-
-        full = seq_logprob(full_text)
-        q_only = seq_logprob(q_text)
-        return full - q_only
+        q_ids = self._encode(question)
+        full_ids = self._encode(f"{question} {option}" if question else option)
+        q_lp = mean_logprob_from_logits(self._logits(q_ids), q_ids) if len(q_ids) >= 2 else 0.0
+        full_lp = mean_logprob_from_logits(self._logits(full_ids), full_ids)
+        return full_lp - q_lp
 
     def answer(self, question: str, options: tuple[str, ...]) -> tuple[int, float]:
         """Answer one QA item by scoring each option's continuation."""

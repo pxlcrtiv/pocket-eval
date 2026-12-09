@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import json
 import math
+import re
 
 import pytest
 
-from pocket_eval.backends import NgramLM, RandomBaseline
+from pocket_eval.backends import HFModel, NgramLM, RandomBaseline
 from pocket_eval.core import (
     PerplexityError,
     QaItem,
@@ -454,3 +455,239 @@ def test_hf_adapter_score_corpus_reports_model_token_count(monkeypatch):
     assert hf.score_corpus(["a"]) == CorpusScore(perplexity=2.5, tokens=11)
     assert hf.seed is None
     assert hf.report_notes() == []
+
+
+# ------------------------------------------------- continuation score seam
+def test_best_option_passes_raw_strings_not_token_lists():
+    """The selector hands raw text to the scorer; tokenization belongs to the
+    adapter that owns the tokenizer, so one call shape cannot hit two seams."""
+    seen: list[tuple[str, str]] = []
+
+    def scorer(question: str, option: str) -> float:
+        seen.append((question, option))
+        return float(len(option))
+
+    pred, score = best_option("What token standard?  ", ("A B", "C"), scorer)
+    assert seen == [
+        ("What token standard?  ", "A B"),
+        ("What token standard?  ", "C"),
+    ]
+    assert pred == 0  # "A B" is longer, so the length-based scorer prefers it
+    assert score == 3.0
+
+
+def _true_log_prob(question: str, option: str, lm: NgramLM) -> float:
+    """True conditional log P(option | question): the joint sequence log-prob.
+
+    Sum of per-token log-probs over question+option transitions minus the
+    question's own. Unnormalized by length, which is exactly why it is not
+    the default: it penalizes longer options mechanically.
+    """
+    q, o = tokenize(question), tokenize(option)
+    full = q + o
+
+    def seq_logp(tokens: list[str]) -> float:
+        return sum(lm.logprob(tokens[i - 1] if i else None, tokens[i]) for i in range(len(tokens)))
+
+    return seq_logp(full) - seq_logp(q)
+
+
+def test_ngram_continuation_gain_formula_pinning():
+    """The score is mean(full) - mean(question), pinned on a known item and
+    explicitly distinguished from true log P (same item: -13.07651)."""
+    it = ITEMS[0]
+    q, opt = it.question, it.options[0]
+    expected_gain = LM.mean_logprob(tokenize(q) + tokenize(opt)) - LM.mean_logprob(tokenize(q))
+
+    score = LM.score_continuation(q, opt)  # raw strings, one tokenization seam
+    assert score == pytest.approx(expected_gain, abs=1e-12)
+    assert score == pytest.approx(0.010497695585079292, abs=1e-12)
+
+    true_logp = _true_log_prob(q, opt, LM)
+    assert true_logp == pytest.approx(-13.07650999666187, abs=1e-9)
+    assert score != true_logp  # a difference of means is not a log-probability
+
+
+def test_heuristic_beats_true_logp_and_the_gap_is_pinned():
+    """Pin 10/12 for the heuristic and 4/12 for true log P, with 7/12
+    divergences: switching the default to true log P would be a regression."""
+    heuristic_correct = true_correct = divergent = 0
+    for it in ITEMS:
+        h_scores = [LM.score_continuation(it.question, opt) for opt in it.options]
+        t_scores = [_true_log_prob(it.question, opt, LM) for opt in it.options]
+        h_pred = max(range(4), key=lambda i: h_scores[i])
+        t_pred = max(range(4), key=lambda i: t_scores[i])
+        heuristic_correct += h_pred == it.answer
+        true_correct += t_pred == it.answer
+        divergent += h_pred != t_pred
+
+    assert heuristic_correct == 10
+    assert true_correct == 4
+    assert divergent == 7
+    heuristic_matches = sum(
+        1
+        for it in ITEMS
+        if best_option(it.question, it.options, LM.score_continuation)[0] == it.answer
+    )
+    assert heuristic_matches == 10
+
+
+# ------------------------------------------------- HF stub seam (no torch)
+class _FakeTokenizer:
+    """Word-level stand-in for an HF tokenizer; records every text it sees."""
+
+    def __init__(self) -> None:
+        self.texts: list[str] = []
+        self.vocab: dict[str, int] = {}
+
+    def _id(self, token: str) -> int:
+        if token not in self.vocab:
+            self.vocab[token] = len(self.vocab) + 1  # 0 stays pad
+        return self.vocab[token]
+
+    def __call__(self, text: str, **kwargs) -> dict:
+        self.texts.append(text)
+        ids = [self._id(tok) for tok in re.findall(r"[a-z0-9]+(?:'[a-z0-9]+)?|-", text.lower())]
+        return {"input_ids": [ids]}
+
+
+class _ScriptedModel:
+    """Model stub: scripted logits per transition. The final transition gets
+    a bonus when the sequence ends in a preferred token."""
+
+    def __init__(self, vocab: int = 64) -> None:
+        self.preferred_final: set[int] = set()
+        self.vocab = vocab
+        self.seen_ids: list[list[int]] = []
+
+    def __call__(self, ids, **kwargs) -> list[list[float]]:
+        self.seen_ids.append(list(ids))
+        rows = []
+        # causal shift: len(ids) - 1 prediction rows, row i predicting ids[i + 1]
+        for i in range(len(ids) - 1):
+            row = [0.0] * self.vocab
+            nxt = ids[i + 1]
+            row[nxt] = 6.0 if (i == len(ids) - 2 and nxt in self.preferred_final) else 0.5
+            rows.append(row)
+        return rows
+
+
+def _mean_logp_from_logits(logits: list[list[float]], ids: list[int]) -> float:
+    """Test oracle: mean log-softmax probability of ids under causal logits."""
+    total = 0.0
+    for i, token_id in enumerate(ids[1:]):
+        row = logits[i]
+        row_max = max(row)
+        log_z = row_max + math.log(math.fsum(math.exp(v - row_max) for v in row))
+        total += row[token_id] - log_z
+    return total / (len(ids) - 1)
+
+
+def _hf_with_stubs(monkeypatch, preferred_final: set[int] | None = None):
+    """HFModel with the tokenizer and model edges replaced by fakes.
+
+    torch/transformers are unavailable, so the two edges that need them are
+    stubbed; everything between them (encoding, the pure log-prob math, the
+    subtraction, ranking, the corpus denominator) is the real code.
+    """
+    tok = _FakeTokenizer()
+    model = _ScriptedModel()
+    if preferred_final is not None:
+        model.preferred_final = preferred_final
+    hf = HFModel("x/y")
+    monkeypatch.setattr(HFModel, "_load", lambda self: None)
+    hf._tok = tok
+    hf._logits = lambda ids: model(ids)
+    return hf, tok, model
+
+
+def test_hf_score_continuation_scores_raw_text_once(monkeypatch):
+    hf, tok, model = _hf_with_stubs(monkeypatch)
+    question, option = "Which token standard?", "ERC-20"
+
+    q_ids = tok(question)["input_ids"][0]
+    full_ids = tok(question + " " + option)["input_ids"][0]
+    tok.texts.clear()
+
+    score = hf.score_continuation(question, option)
+
+    # exactly two tokenizations of the raw strings — no token-list join and
+    # re-tokenize, no second tokenizer
+    assert tok.texts == [question, question + " " + option]
+    # the model sees the tokenizer's ids for those raw strings
+    assert model.seen_ids == [q_ids, full_ids]
+    expected = _mean_logp_from_logits(model(full_ids), full_ids) - _mean_logp_from_logits(
+        model(q_ids), q_ids
+    )
+    assert score == pytest.approx(expected, abs=1e-12)
+
+
+def test_hf_best_option_ranks_by_continuation_gain(monkeypatch):
+    hf, tok, model = _hf_with_stubs(monkeypatch)
+    question = "Which token standard?"
+    options = ("alpha", "beta", "gamma", "delta")
+    for opt in options:  # assign stable ids before scripting the final transition
+        tok(opt)
+    model.preferred_final = {tok.vocab["beta"]}
+
+    def oracle_gain(option: str) -> float:
+        q_ids = tok(question)["input_ids"][0]
+        full_ids = tok(question + " " + option)["input_ids"][0]
+        return _mean_logp_from_logits(model(full_ids), full_ids) - _mean_logp_from_logits(
+            model(q_ids), q_ids
+        )
+
+    expected = {i: oracle_gain(opt) for i, opt in enumerate(options)}
+    pred, score = best_option(question, options, hf.score_continuation)
+    assert pred == 1  # beta is the scripted favorite
+    assert expected[1] > max(v for i, v in expected.items() if i != 1)
+    assert score == pytest.approx(expected[pred], abs=1e-12)
+
+
+class _FakeBatchTokenizer:
+    """Pads a batch of word tokens; stands in for the HF tokenizer."""
+
+    pad_token = 0
+    eos_token = 2
+
+    def __init__(self, vocab: dict[str, int]) -> None:
+        self.vocab = vocab
+
+    def __call__(self, texts, **kwargs) -> dict:
+        rows = [[self.vocab[tok] for tok in text.split()] for text in texts]
+        width = max(len(row) for row in rows)
+        ids = [row + [0] * (width - len(row)) for row in rows]
+        mask = [[1] * len(row) + [0] * (width - len(row)) for row in rows]
+        return {"input_ids": ids, "attention_mask": mask}
+
+
+def test_hf_corpus_denominator_excludes_padding(monkeypatch):
+    """The reported token count is the loss denominator: pads are masked in
+    the labels and the causal shift drops one position per sequence."""
+    from pocket_eval.backends import HFModel, masked_labels, shifted_token_count
+
+    tok = _FakeBatchTokenizer({"a": 1, "b": 2, "c": 3, "d": 4, "e": 5})
+    hf = HFModel("x/y")
+    monkeypatch.setattr(HFModel, "_load", lambda self: None)
+    hf._tok = tok
+    seen: dict = {}
+
+    def fake_model_loss(input_ids, attention_mask, labels):
+        seen["input_ids"] = input_ids
+        seen["attention_mask"] = attention_mask
+        seen["labels"] = labels
+        return 2.5
+
+    monkeypatch.setattr(hf, "_model_loss", fake_model_loss)
+
+    score = hf.score_corpus(["a b c", "d e"])
+
+    assert seen["input_ids"] == [[1, 2, 3], [4, 5, 0]]
+    assert seen["attention_mask"] == [[1, 1, 1], [1, 1, 0]]
+    assert seen["labels"] == masked_labels(seen["input_ids"], seen["attention_mask"])
+    assert seen["labels"] == [[1, 2, 3], [4, 5, -100]]
+    # 3 non-pad shifted positions: the first token of each row is dropped by
+    # the causal shift and the pad is ignored. attention_mask.sum() would be
+    # 5; counting pads would be 6.
+    assert score.tokens == shifted_token_count(seen["labels"]) == 3
+    assert score.perplexity == pytest.approx(math.exp(2.5))

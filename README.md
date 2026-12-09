@@ -153,9 +153,13 @@ pocket-eval corpus
 2. `NgramLM` — add-1 smoothed word bigram trained at runtime on the bundled
    corpus; OOV words map to `<unk>` at query time only. Training is
    deterministic: same corpus bytes → same probabilities.
-3. QA scoring — options are ranked by `log P(option | question)` (mean
-   log-prob of the full sequence minus the question alone), the standard
-   continuation score, applied identically to the n-gram and HF backends.
+3. QA scoring — options are ranked by a length-normalized continuation gain:
+   the mean log-prob of the question+option sequence minus the mean log-prob
+   of the question alone. That is a difference of means, not
+   `log P(option | question)` and not a probability; the length normalization
+   counteracts option-length bias. Each backend tokenizes once from the raw
+   text, so the same call shape means the same thing for the n-gram and HF
+   backends (and the selector passes no token lists).
 4. `RandomBaseline` — one seeded PRNG stream per run: varied picks,
    reproducible reports.
 5. Reports render as stable markdown or JSON — no timestamps, no headers

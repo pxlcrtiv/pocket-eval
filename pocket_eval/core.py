@@ -97,7 +97,7 @@ class QaResult:
     item_id: str
     correct: bool
     predicted: int
-    score: float  # chosen-option score (log-prob per token, higher = better)
+    score: float  # chosen-option continuation gain (difference of means, higher = better)
 
 
 class PerplexityError(ValueError):
@@ -136,14 +136,16 @@ def perplexity_from_logprobs(logprobs: list[float]) -> float:
 def best_option(question: str, options: tuple[str, ...], score_continuation) -> tuple[int, float]:
     """Pick the option a scorer rates as the most likely continuation.
 
-    ``score_continuation(question_tokens, option_tokens)`` returns the mean
-    log-probability of the option tokens given the question tokens.
-    Returns ``(option_index, score)`` — ties resolved by lowest index.
+    ``score_continuation(question, option)`` receives the raw strings and
+    returns a length-normalized continuation gain — a difference of means,
+    not a log-probability (see the adapters). Tokenization is the scorer's
+    job, so the selector does not re-tokenize behind the adapter's back and
+    one call shape cannot hit two tokenizers. Returns
+    ``(option_index, score)`` — ties resolved by lowest index.
     """
-    q_tokens = tokenize(question)
     best_i, best_score = 0, -math.inf
     for i, opt in enumerate(options):
-        s = score_continuation(q_tokens, tokenize(opt))
+        s = score_continuation(question, opt)
         if s > best_score:
             best_i, best_score = i, s
     return best_i, best_score
