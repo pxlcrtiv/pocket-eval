@@ -8,7 +8,7 @@ import re
 
 import pytest
 
-from pocket_eval.backends import HFModel, NgramLM, RandomBaseline
+from pocket_eval.backends import HFModel, NgramLM, RandomBaseline, make_backend
 from pocket_eval.core import (
     PerplexityError,
     QaItem,
@@ -140,10 +140,10 @@ def test_random_baseline_approximates_chance():
 
 # ---------------------------------------------------------------- reports
 def test_report_markdown_deterministic_and_complete():
-    from pocket_eval.cli import run_eval
+    from pocket_eval.eval_loop import run_eval
     from pocket_eval.report import render_markdown
 
-    r = run_eval("ngram", None, 7, CORPUS, ITEMS, with_ppl=True)
+    r = run_eval(make_backend("ngram", CORPUS, seed=7), CORPUS, ITEMS, with_ppl=True)
     md = render_markdown(r)
     assert "# pocket-eval report" in md
     assert "520.72" in md
@@ -154,10 +154,10 @@ def test_report_markdown_deterministic_and_complete():
 
 
 def test_report_json_roundtrip():
-    from pocket_eval.cli import run_eval
+    from pocket_eval.eval_loop import run_eval
     from pocket_eval.report import render_json
 
-    r = run_eval("ngram", None, 7, CORPUS, ITEMS, with_ppl=True)
+    r = run_eval(make_backend("ngram", CORPUS, seed=7), CORPUS, ITEMS, with_ppl=True)
     payload = json.loads(render_json(r))
     assert payload["qa"]["correct"] == 10
     assert payload["qa"]["total"] == 12
@@ -218,6 +218,66 @@ def test_cli_demo_json_valid(capsys):
     assert payload["qa"]["correct"] == 10
 
 
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["qa", "--backend", "ngram", "--format", "json"],
+        ["demo", "--format", "json"],
+    ],
+)
+def test_cli_resolves_backend_through_make_backend_before_the_loop(argv, monkeypatch, capsys):
+    """qa/demo resolve their Backend once, in the CLI, and hand the loop the
+    object — the loop never sees a backend name."""
+    from pocket_eval import backends
+    from pocket_eval import cli as cli_mod
+
+    seen: dict[str, object] = {}
+    real_make_backend = backends.make_backend
+    real_run_eval = cli_mod.run_eval
+
+    def spy_make_backend(name, corpus, model=None, seed=7):
+        backend = real_make_backend(name, corpus, model=model, seed=seed)
+        seen["factory_arg"] = name
+        seen["backend"] = backend
+        return backend
+
+    def spy_run_eval(backend, corpus, items, with_ppl):
+        seen["loop_arg"] = backend
+        return real_run_eval(backend, corpus, items, with_ppl)
+
+    monkeypatch.setattr(backends, "make_backend", spy_make_backend)
+    monkeypatch.setattr(cli_mod, "run_eval", spy_run_eval)
+
+    assert cli_mod.main(argv) == 0
+
+    assert seen["factory_arg"] == "ngram"
+    loop_backend = seen["loop_arg"]
+    assert not isinstance(loop_backend, str)
+    assert loop_backend is seen["backend"]
+    assert loop_backend.name == "ngram-v1 (bundled bigram)"
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["qa"]["correct"] == 10
+    assert payload["model"] == "ngram-v1 (bundled bigram)"
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["qa", "--backend", "ngram", "--model", "foo"],
+        ["perplexity", "hello", "--backend", "random", "--model", "foo"],
+    ],
+)
+def test_cli_rejects_model_for_non_hf_backend(argv, capsys):
+    """--model is an HF-only option; on any other backend it is a usage error
+    (exit 2), not a silently ignored or dead parameter."""
+    from pocket_eval.cli import main
+
+    assert main(argv) == 2
+    err = capsys.readouterr().err
+    assert "--model" in err
+    assert "huggingface" in err
+
+
 # ---------------------------------------------------------------- backend seam
 def test_backend_protocol_conformance():
     """Every real backend satisfies the core.Backend seam — the eval loop
@@ -266,6 +326,9 @@ def test_run_eval_accepts_a_fake_backend():
 
             return CorpusScore(perplexity=42.0, tokens=0)
 
+        def corpus_ppl(self, corpus):
+            return self.score_corpus(corpus).perplexity
+
         def report_notes(self):
             return []
 
@@ -273,7 +336,7 @@ def test_run_eval_accepts_a_fake_backend():
         QaItem(id="a", topic="t", question="q1", options=("x", "y", "z", "w"), answer=0),
         QaItem(id="b", topic="t", question="q2", options=("x", "y", "z", "w"), answer=3),
     ]
-    r = run_eval(FakeBackend(), None, 7, [], items, with_ppl=True)
+    r = run_eval(FakeBackend(), [], items, with_ppl=True)
     assert r.backend == "fake"
     assert r.model == "fake"
     assert r.corpus_ppl == 42.0
@@ -301,6 +364,9 @@ def test_run_eval_crosses_the_deep_eval_module():
 
             return CorpusScore(perplexity=42.0, tokens=0)
 
+        def corpus_ppl(self, corpus):
+            return self.score_corpus(corpus).perplexity
+
         def report_notes(self):
             return []
 
@@ -308,7 +374,7 @@ def test_run_eval_crosses_the_deep_eval_module():
         QaItem(id="a", topic="t", question="q1", options=("x", "y", "z", "w"), answer=0),
         QaItem(id="b", topic="t", question="q2", options=("x", "y", "z", "w"), answer=3),
     ]
-    r = run_eval(FakeBackend(), None, 7, [], items, with_ppl=True)
+    r = run_eval(FakeBackend(), [], items, with_ppl=True)
     assert r.backend == "fake"
     assert r.model == "fake"
     assert r.corpus_ppl == 42.0
@@ -319,13 +385,14 @@ def test_run_eval_crosses_the_deep_eval_module():
     assert [d.score for d in r.qa_details] == [1.5, 1.5]
 
 
-def test_run_eval_string_still_works():
-    """Backwards compatibility: the CLI passes strings, resolved by the factory."""
-    from pocket_eval.cli import run_eval
+def test_run_eval_rejects_a_string_backend_name():
+    """The loop takes a resolved Backend only. A bare name would be a second
+    string->Backend resolution site inside the loop, so it is a programming
+    error, not something to silently resolve a second time."""
+    from pocket_eval.eval_loop import run_eval
 
-    r = run_eval("ngram", None, 7, CORPUS, ITEMS, with_ppl=False)
-    assert r.qa_correct == 10
-    assert r.backend == "ngram-v1 (bundled bigram)"
+    with pytest.raises(TypeError, match="make_backend"):
+        run_eval("ngram", CORPUS, ITEMS, with_ppl=False)
 
 
 def test_average_logprob_is_shared():
@@ -383,6 +450,9 @@ def test_run_eval_reads_report_context_from_the_seam():
         def score_corpus(self, corpus):
             return CorpusScore(perplexity=42.0, tokens=9)
 
+        def corpus_ppl(self, corpus):
+            return self.score_corpus(corpus).perplexity
+
         def report_notes(self):
             return ["fake note"]
 
@@ -390,25 +460,25 @@ def test_run_eval_reads_report_context_from_the_seam():
         QaItem(id="a", topic="t", question="q1", options=("x", "y", "z", "w"), answer=0),
         QaItem(id="b", topic="t", question="q2", options=("x", "y", "z", "w"), answer=3),
     ]
-    r = run_eval(FakeBackend(), None, 7, [], items, with_ppl=True)
+    r = run_eval(FakeBackend(), [], items, with_ppl=True)
     assert r.seed == 11
     assert r.corpus_ppl == 42.0
     assert r.corpus_tokens == 9
     assert r.notes == ["fake note"]
 
 
-def test_run_eval_string_and_object_agree_on_report_context():
-    """Resolving a CLI string through make_backend yields exactly the report
-    context of the equivalent adapter handed to run_eval directly."""
-    from pocket_eval.cli import run_eval
+def test_two_object_paths_agree_on_report_context():
+    """The factory and a directly built adapter produce the same report
+    context when both reach run_eval as objects — the string path that used
+    to bridge them is gone."""
+    from pocket_eval.eval_loop import run_eval
 
-    r_str = run_eval("random", None, 5, CORPUS, ITEMS, with_ppl=True)
-    r_obj = run_eval(RandomBaseline(seed=5), None, 5, CORPUS, ITEMS, with_ppl=True)
-    assert r_str.seed == r_obj.seed == 5
-    assert r_str.corpus_ppl == r_obj.corpus_ppl is None
-    assert r_str.corpus_tokens == r_obj.corpus_tokens == 0
-    assert r_str.notes == r_obj.notes
-    assert r_str.qa_correct == r_obj.qa_correct
+    r_factory = run_eval(make_backend("ngram", CORPUS, seed=5), CORPUS, ITEMS, with_ppl=True)
+    r_direct = run_eval(NgramLM(CORPUS, seed=5), CORPUS, ITEMS, with_ppl=True)
+    assert r_factory == r_direct
+    assert r_factory.seed == 5
+    assert r_factory.corpus_ppl is not None
+    assert r_factory.qa_correct == 10
 
 
 def test_ngram_adapter_reports_scored_tokens_and_seed():

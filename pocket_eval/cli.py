@@ -6,8 +6,7 @@ import argparse
 import json
 import sys
 
-from . import __version__
-from .backends import make_backend
+from . import __version__, backends
 from .dataset import load_corpus, load_qa_bench, token_stats
 from .eval_loop import run_eval
 
@@ -56,8 +55,21 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"docs: {stats['docs']} | tokens: {stats['tokens']} | vocab: {stats['vocab']}")
             return EXIT_OK
 
+        # --model is an HF-only option. On any other backend it is a usage
+        # error (exit 2), not a dead parameter that quietly relabels the
+        # report with a model id the adapter never loaded.
+        model = getattr(args, "model", None)
+        backend_name = getattr(args, "backend", None)
+        if model is not None and backend_name is not None and backend_name != "huggingface":
+            print(
+                f"error: --model is only supported with --backend huggingface "
+                f"(got {backend_name!r})",
+                file=sys.stderr,
+            )
+            return EXIT_NO_BACKEND
+
         if args.command == "perplexity":
-            backend_obj = make_backend(args.backend, corpus, model=getattr(args, "model", None))
+            backend_obj = backends.make_backend(args.backend, corpus, model=model)
             texts = [args.text] if args.text else corpus
             try:
                 ppl = backend_obj.corpus_ppl(texts)
@@ -74,8 +86,9 @@ def main(argv: list[str] | None = None) -> int:
             return EXIT_OK
 
         if args.command == "qa":
+            backend_obj = backends.make_backend(args.backend, corpus, model=args.model, seed=args.seed)
             items = load_qa_bench()
-            report = run_eval(args.backend, args.model, args.seed, corpus, items, with_ppl=False)
+            report = run_eval(backend_obj, corpus, items, with_ppl=False)
             if args.format == "json":
                 from .report import render_json
 
@@ -92,8 +105,9 @@ def main(argv: list[str] | None = None) -> int:
             return EXIT_OK
 
         if args.command == "demo":
+            backend_obj = backends.make_backend("ngram", corpus, seed=args.seed)
             items = load_qa_bench()
-            report = run_eval("ngram", None, args.seed, corpus, items, with_ppl=True)
+            report = run_eval(backend_obj, corpus, items, with_ppl=True)
             if args.format == "json":
                 from .report import render_json
 
