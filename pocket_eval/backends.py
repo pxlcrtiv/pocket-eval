@@ -117,10 +117,6 @@ class NgramLM:
             raise PerplexityError("text contains no tokenizable words")
         return CorpusScore(math.exp(-self.mean_logprob(toks)), len(toks))
 
-    def corpus_ppl(self, corpus: list[str]) -> float | None:
-        """Perplexity of the whole corpus, or None when there is nothing to score."""
-        return self.score_corpus(corpus).perplexity
-
     def report_notes(self) -> list[str]:
         """Adapter-specific lines a report should carry.
 
@@ -152,10 +148,6 @@ class RandomBaseline:
     def score_corpus(self, corpus: list[str]) -> CorpusScore:
         """The random baseline has no language model — no perplexity, no scored tokens."""
         return CorpusScore(None, 0)
-
-    def corpus_ppl(self, corpus: list[str]) -> float | None:
-        """The random baseline has no language model — perplexity is unsupported."""
-        return self.score_corpus(corpus).perplexity
 
     def report_notes(self) -> list[str]:
         return ["random baseline: uniform chance floor (seeded, deterministic)"]
@@ -349,10 +341,6 @@ class HFModel:
         """
         ppl, total_tokens = self.corpus_perplexity(corpus)
         return CorpusScore(ppl, total_tokens)
-
-    def corpus_ppl(self, corpus: list[str]) -> float | None:
-        """Perplexity of the whole corpus via the model's cross-entropy loss."""
-        return self.score_corpus(corpus).perplexity
 
     def report_notes(self) -> list[str]:
         return []

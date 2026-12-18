@@ -72,10 +72,11 @@ def main(argv: list[str] | None = None) -> int:
             backend_obj = backends.make_backend(args.backend, corpus, model=model)
             texts = [args.text] if args.text else corpus
             try:
-                ppl = backend_obj.corpus_ppl(texts)
+                score = backend_obj.score_corpus(texts)
             except RuntimeError as exc:
                 print(f"error: {exc}", file=sys.stderr)
                 return EXIT_NO_BACKEND
+            ppl = score.perplexity
             if ppl is None:
                 print(f"error: --backend {args.backend} cannot compute perplexity", file=sys.stderr)
                 return EXIT_ERROR

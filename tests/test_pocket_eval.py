@@ -10,6 +10,7 @@ import pytest
 
 from pocket_eval.backends import HFModel, NgramLM, RandomBaseline, make_backend
 from pocket_eval.core import (
+    CorpusScore,
     PerplexityError,
     QaItem,
     best_option,
@@ -326,9 +327,6 @@ def test_run_eval_accepts_a_fake_backend():
 
             return CorpusScore(perplexity=42.0, tokens=0)
 
-        def corpus_ppl(self, corpus):
-            return self.score_corpus(corpus).perplexity
-
         def report_notes(self):
             return []
 
@@ -363,9 +361,6 @@ def test_run_eval_crosses_the_deep_eval_module():
             from pocket_eval.core import CorpusScore
 
             return CorpusScore(perplexity=42.0, tokens=0)
-
-        def corpus_ppl(self, corpus):
-            return self.score_corpus(corpus).perplexity
 
         def report_notes(self):
             return []
@@ -409,14 +404,77 @@ def test_average_logprob_is_shared():
     )
 
 
-# ---------------------------------------------------------------- perplexity seam
-def test_cli_perplexity_unsupported_backend_reports_none(monkeypatch, capsys):
-    """A backend whose corpus_ppl returns None is reported as unsupported
-    via the Backend seam — not a special-cased string branch."""
+# ------------------------------------------------------------------ corpus query seam
+def test_perplexity_command_calls_only_score_corpus(monkeypatch, capsys):
+    """The perplexity command asks the seam exactly once, through score_corpus.
+    A separate corpus_ppl member is never consulted, even when it exists."""
     from pocket_eval import backends
     from pocket_eval.cli import main
 
-    monkeypatch.setattr(backends.NgramLM, "corpus_ppl", lambda self, corpus: None)
+    calls: list[str] = []
+
+    class SpyBackend:
+        name = "spy"
+        seed = None
+
+        def answer(self, question, options):
+            return (0, 0.0)
+
+        def score_corpus(self, corpus):
+            calls.append("score_corpus")
+            return CorpusScore(perplexity=8.25, tokens=2)
+
+        def corpus_ppl(self, corpus):
+            calls.append("corpus_ppl")
+            return 99.0
+
+        def report_notes(self):
+            return []
+
+    monkeypatch.setattr(backends, "make_backend", lambda *a, **k: SpyBackend())
+    assert main(["perplexity", "hello", "--backend", "ngram"]) == 0
+    assert calls == ["score_corpus"]  # one corpus query, not two
+    assert "8.25" in capsys.readouterr().out
+
+
+def test_backend_seam_has_one_corpus_query():
+    """The seam exposes exactly one corpus query — score_corpus, returning
+    perplexity plus the token count. A backend with no corpus_ppl member
+    satisfies it, and run_eval takes the perplexity from that single result."""
+    from pocket_eval.cli import run_eval
+    from pocket_eval.core import Backend
+
+    class ScoreOnlyBackend:
+        name = "score-only"
+        seed = 3
+
+        def answer(self, question, options):
+            return (0, 1.0)
+
+        def score_corpus(self, corpus):
+            return CorpusScore(perplexity=12.5, tokens=4)
+
+        def report_notes(self):
+            return ["score-only note"]
+
+    backend = ScoreOnlyBackend()
+    assert isinstance(backend, Backend)
+    items = [QaItem(id="a", topic="t", question="q1", options=("x", "y", "z", "w"), answer=0)]
+    r = run_eval(backend, ["doc"], items, with_ppl=True)
+    assert r.corpus_ppl == 12.5
+    assert r.corpus_tokens == 4
+    assert r.notes == ["score-only note"]
+
+
+# ------------------------------------------------------------------ perplexity seam
+def test_cli_perplexity_unsupported_backend_reports_none(monkeypatch, capsys):
+    """A backend whose score_corpus reports no perplexity is reported as
+    unsupported via the Backend seam — not a special-cased string branch."""
+    from pocket_eval import backends
+    from pocket_eval.cli import main
+    from pocket_eval.core import CorpusScore
+
+    monkeypatch.setattr(backends.NgramLM, "score_corpus", lambda self, corpus: CorpusScore(None, 0))
     assert main(["perplexity", "hello", "--backend", "ngram"]) == 1
     err = capsys.readouterr().err
     assert "cannot compute perplexity" in err
@@ -424,11 +482,12 @@ def test_cli_perplexity_unsupported_backend_reports_none(monkeypatch, capsys):
 
 def test_cli_perplexity_hf_uses_seam(monkeypatch, capsys):
     """The huggingface perplexity path resolves via make_backend and calls
-    corpus_ppl — not a direct corpus_perplexity bypass."""
+    score_corpus — not a direct corpus_perplexity bypass."""
     from pocket_eval import backends
     from pocket_eval.cli import main
+    from pocket_eval.core import CorpusScore
 
-    monkeypatch.setattr(backends.HFModel, "corpus_ppl", lambda self, corpus: 99.9)
+    monkeypatch.setattr(backends.HFModel, "score_corpus", lambda self, corpus: CorpusScore(99.9, 11))
     assert main(["perplexity", "hello", "--backend", "huggingface", "--model", "x/y"]) == 0
     assert "99.90" in capsys.readouterr().out
 
@@ -449,9 +508,6 @@ def test_run_eval_reads_report_context_from_the_seam():
 
         def score_corpus(self, corpus):
             return CorpusScore(perplexity=42.0, tokens=9)
-
-        def corpus_ppl(self, corpus):
-            return self.score_corpus(corpus).perplexity
 
         def report_notes(self):
             return ["fake note"]
