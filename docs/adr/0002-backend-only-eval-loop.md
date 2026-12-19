@@ -42,7 +42,7 @@ the adapter/factory layer rather than only on `core.Backend`.
   behavior change is `qa --backend ngram --model foo`, which now exits 2.
 - `run_eval` is internal to the repo; the string mode had a single test anchor.
   The object-only contract also lets the QA loop stay unit-testable with a
-  scripted fake that satisfies the protocol (including `corpus_ppl`).
+  scripted fake that satisfies the protocol (including `score_corpus`).
 - Supersedes the closing paragraph of ADR-0001, which described the dual
   string/object interface. ADR-0001's other points (single mapping site,
   shared `average_logprob`, removed dead regex) still stand.

@@ -16,7 +16,11 @@ existed in both `core.average_logprob` and `NgramLM.mean_logprob`.
 ## Decision
 
 1. `core.Backend` is a `@runtime_checkable` Protocol with `name`,
-   `answer(question, options) -> (idx, score)`, and `corpus_ppl(corpus)`.
+   `answer(question, options) -> (idx, score)`, and
+   `score_corpus(corpus) -> CorpusScore(perplexity, tokens)` — the single
+   corpus query. (Originally `corpus_ppl(corpus)`; superseded 2026-12-18 so
+   callers get perplexity *and* token count in one call and never ask a
+   second way.)
    All three backends implement it; the eval loop branches on nothing.
 2. String→Backend mapping happens exactly once, in `backends.make_backend`.
    The string never escapes the CLI parser boundary.
