@@ -481,14 +481,10 @@ Instruct-tuned models expect chat templates; base models expect raw text. Scorin
 
 ## 2026-11-13 — Eval tip of the day: Determinism is a feature of harnesses
 
-<<<<<<< Updated upstream
 Same model + same seed + same input must give the same report. If your eval is not bit-reproducible, regressions are invisible and comparisons are marketing.
 
 > `pocket-eval demo --format json`
 
-=======
-Same model + same seed + same i
->>>>>>> Stashed changes
 
 ## 2026-11-14 — Eval tip of the day: Bound the runtime dependency
 
