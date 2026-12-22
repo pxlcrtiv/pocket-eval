@@ -73,3 +73,36 @@ def render_json(r: EvalReport) -> str:
         "notes": r.notes,
     }
     return json.dumps(payload, indent=2, sort_keys=True) + "\n"
+
+
+FORMATS = ("json", "markdown", "table")
+
+
+def render_table(r: EvalReport) -> str:
+    """Per-question table view: the qa summary line plus one line per item."""
+    lines = [r.qa_summary]
+    for d in r.qa_details:
+        mark = "correct" if d.correct else "missed  "
+        lines.append(f"  {d.item_id}  {mark}  score={d.score:.4f}")
+    return "\n".join(lines)
+
+
+def render(r: EvalReport, fmt: str) -> str:
+    """Render *r* as *fmt* (one of FORMATS).
+
+    The single formatting seam for every command: json, markdown and the qa
+    table all come from here, so cli.main writes one string and never reads
+    EvalReport internals or picks a renderer per command.  The result is
+    stdout-ready and ends in exactly one newline.
+    """
+    if fmt == "json":
+        text = render_json(r)
+    elif fmt == "markdown":
+        text = render_markdown(r)
+    elif fmt == "table":
+        text = render_table(r)
+    else:
+        raise ValueError(
+            f"unknown report format {fmt!r}; expected one of: {', '.join(FORMATS)}"
+        )
+    return text if text.endswith("\n") else text + "\n"
