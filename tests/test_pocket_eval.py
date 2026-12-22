@@ -166,6 +166,37 @@ def test_report_json_roundtrip():
     assert len(payload["qa"]["details"]) == 12
 
 
+def test_render_seam_covers_every_format_and_reproduces_cli_table(capsys):
+    """render(report, fmt) is the single format seam: json and markdown render
+    unchanged, and the qa table view comes from the seam — byte-identical to
+    the old end-to-end table, so cli.main no longer reads EvalReport internals."""
+    from pocket_eval.cli import main
+    from pocket_eval.eval_loop import run_eval
+    from pocket_eval.report import render
+
+    r = run_eval(make_backend("ngram", CORPUS, seed=7), CORPUS, ITEMS, with_ppl=True)
+
+    payload = json.loads(render(r, "json"))
+    assert payload["qa"]["correct"] == 10
+    assert payload["qa"]["total"] == 12
+    assert payload["corpus"]["perplexity"] == pytest.approx(520.7238, abs=1e-3)
+
+    md = render(r, "markdown")
+    assert "# pocket-eval report" in md
+    assert "520.72" in md
+    assert "83.3%" in md
+
+    table = render(r, "table")
+    assert table.splitlines()[0] == "10/12 correct (83.3%)"
+    assert len(table.splitlines()) == 1 + r.qa_total
+
+    assert main(["qa", "--backend", "ngram", "--seed", "7"]) == 0
+    assert capsys.readouterr().out == table
+
+    assert main(["demo", "--format", "table"]) == 0
+    assert capsys.readouterr().out == table
+
+
 # ---------------------------------------------------------------- CLI
 def test_cli_demo_exit_zero(capsys):
     from pocket_eval.cli import main
