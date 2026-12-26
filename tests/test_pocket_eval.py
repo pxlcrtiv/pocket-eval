@@ -13,6 +13,8 @@ from pocket_eval.core import (
     CorpusScore,
     PerplexityError,
     QaItem,
+    UnscoreableText,
+    answer_question,
     best_option,
     perplexity_from_logprobs,
     tokenize,
@@ -740,7 +742,11 @@ def _mean_logp_from_logits(logits: list[list[float]], ids: list[int]) -> float:
     return total / (len(ids) - 1)
 
 
-def _hf_with_stubs(monkeypatch, preferred_final: set[int] | None = None):
+def _hf_with_stubs(
+    monkeypatch,
+    preferred_final: set[int] | None = None,
+    vocab: int = 64,
+):
     """HFModel with the tokenizer and model edges replaced by fakes.
 
     torch/transformers are unavailable, so the two edges that need them are
@@ -748,7 +754,7 @@ def _hf_with_stubs(monkeypatch, preferred_final: set[int] | None = None):
     subtraction, ranking, the corpus denominator) is the real code.
     """
     tok = _FakeTokenizer()
-    model = _ScriptedModel()
+    model = _ScriptedModel(vocab)
     if preferred_final is not None:
         model.preferred_final = preferred_final
     hf = HFModel("x/y")
@@ -758,21 +764,25 @@ def _hf_with_stubs(monkeypatch, preferred_final: set[int] | None = None):
     return hf, tok, model
 
 
-def test_hf_score_continuation_scores_raw_text_once(monkeypatch):
+def test_hf_score_continuation_scores_option_question_and_pair(monkeypatch):
+    """The core policy scores the option alone (to let the adapter decide
+    wordlessness), then the question, then the pair — three tokenizations of
+    raw strings, no token-list join and re-tokenize, no second tokenizer."""
     hf, tok, model = _hf_with_stubs(monkeypatch)
     question, option = "Which token standard?", "ERC-20"
 
+    opt_ids = tok(option)["input_ids"][0]
     q_ids = tok(question)["input_ids"][0]
     full_ids = tok(question + " " + option)["input_ids"][0]
     tok.texts.clear()
 
     score = hf.score_continuation(question, option)
 
-    # exactly two tokenizations of the raw strings — no token-list join and
-    # re-tokenize, no second tokenizer
-    assert tok.texts == [question, question + " " + option]
+    # exactly three tokenizations of the raw strings — the option-only call is
+    # the wordless decision, not a duplicate tokenizer
+    assert tok.texts == [option, question, question + " " + option]
     # the model sees the tokenizer's ids for those raw strings
-    assert model.seen_ids == [q_ids, full_ids]
+    assert model.seen_ids == [opt_ids, q_ids, full_ids]
     expected = _mean_logp_from_logits(model(full_ids), full_ids) - _mean_logp_from_logits(
         model(q_ids), q_ids
     )
@@ -782,10 +792,13 @@ def test_hf_score_continuation_scores_raw_text_once(monkeypatch):
 def test_hf_best_option_ranks_by_continuation_gain(monkeypatch):
     hf, tok, model = _hf_with_stubs(monkeypatch)
     question = "Which token standard?"
-    options = ("alpha", "beta", "gamma", "delta")
+    # Two-token options: HF's causal seam refuses single-token sequences, and
+    # the new policy scores the option alone, so a one-token option is
+    # UnscoreableText (-inf) rather than rankable.
+    options = ("alpha one", "beta two", "gamma three", "delta four")
     for opt in options:  # assign stable ids before scripting the final transition
         tok(opt)
-    model.preferred_final = {tok.vocab["beta"]}
+    model.preferred_final = {tok.vocab["two"]}
 
     def oracle_gain(option: str) -> float:
         q_ids = tok(question)["input_ids"][0]
@@ -848,3 +861,409 @@ def test_hf_corpus_denominator_excludes_padding(monkeypatch):
     # 5; counting pads would be 6.
     assert score.tokens == shifted_token_count(seen["labels"]) == 3
     assert score.perplexity == pytest.approx(math.exp(2.5))
+
+
+# ------------------------------------------------- continuation-gain policy (core)
+def _fake_score_text(table: dict[str, float]):
+    """Adapter stand-in: raw string -> mean log-prob from a fixed table.
+
+    A missing string raises ``UnscoreableText`` — the benign case where the
+    adapter genuinely cannot score that text (no tokens, too short for a
+    causal LM). Real anomalies (NaN log-probs, out-of-range ids) are plain
+    ``PerplexityError`` and are modelled by ``_plain_error_score_text``.
+    """
+
+    def score_text(text: str) -> float:
+        if text not in table:
+            raise UnscoreableText(f"not scoreable: {text!r}")
+        return table[text]
+
+    return score_text
+
+
+def _unscoreable_score_text(table: dict[str, float]):
+    """Adapter stand-in whose missing strings are the benign unscoreable case."""
+
+    def score_text(text: str) -> float:
+        if text not in table:
+            raise UnscoreableText(f"unscoreable: {text!r}")
+        return table[text]
+
+    return score_text
+
+
+def _plain_error_score_text(table: dict[str, float]):
+    """Adapter stand-in whose failures are real PerplexityError, not the
+    benign UnscoreableText case (NaN/non-finite log-probs, out-of-range ids)."""
+
+    def score_text(text: str) -> float:
+        if text not in table:
+            raise PerplexityError(f"cannot score: {text!r}")
+        return table[text]
+
+    return score_text
+
+
+def _punct_dropping_score_text(table: dict[str, float]):
+    """Adapter stand-in that ignores punctuation-only fragments.
+
+    A tokenizer drops "..." entirely, so "q ..." scores as the question
+    alone; this mimics that seam behavior for the wordless-option edge.
+    """
+
+    def score_text(text: str) -> float:
+        key = " ".join(tokenize(text))
+        if key == "":
+            # A tokenizer dropped everything: the adapter has no tokens to
+            # score, which is the benign unscoreable case.
+            raise UnscoreableText(f"no tokens after tokenization: {text!r}")
+        if key not in table:
+            raise PerplexityError(f"not scoreable: {text!r}")
+        return table[key]
+
+    return score_text
+
+
+def test_continuation_gain_is_joint_mean_minus_question_mean():
+    """The policy lives in core: one difference of means, no adapter copy."""
+    from pocket_eval.core import continuation_gain
+
+    score_text = _fake_score_text({"q o": -1.0, "q": -2.0, "o": -3.0})
+    assert continuation_gain(score_text, "q", "o") == pytest.approx(1.0)
+
+
+def test_continuation_gain_empty_question_falls_back_to_option_mean():
+    from pocket_eval.core import continuation_gain
+
+    score_text = _fake_score_text({"o": -3.0})
+    assert continuation_gain(score_text, "", "o") == pytest.approx(-3.0)
+
+
+def test_continuation_gain_empty_option_is_minus_infinity():
+    from pocket_eval.core import continuation_gain
+
+    score_text = _fake_score_text({"q": -2.0})
+    assert continuation_gain(score_text, "q", "") == -math.inf
+
+
+def test_continuation_gain_punctuation_only_option_is_minus_infinity():
+    """A punctuation-only option has no word tokens: it cannot be a
+    continuation even when the question is scoreable. The old strip-only
+    guard let it through and produced a 0.0 gain."""
+    from pocket_eval.core import continuation_gain
+
+    score_text = _punct_dropping_score_text({"q": -2.0, "q o": -1.0, "o": -3.0})
+    assert continuation_gain(score_text, "q", "...") == -math.inf
+
+
+def test_punctuation_only_option_cannot_win_best_option():
+    """The wordless option must not win against a valid continuation. The
+    valid option's gain is negative here, so the old 0.0 would win."""
+    from pocket_eval.core import best_option, continuation_gain
+
+    score_text = _punct_dropping_score_text({"q": -2.0, "q o": -3.0, "o": -4.0})
+    pred, score = best_option(
+        "q", ("...", "o"), lambda q, o: continuation_gain(score_text, q, o)
+    )
+    assert pred == 1
+    assert score == pytest.approx(-1.0)
+
+
+def test_punctuation_only_option_cannot_win_answer_question():
+    from pocket_eval.core import answer_question
+
+    score_text = _punct_dropping_score_text({"q": -2.0, "q o": -3.0, "o": -4.0})
+    pred, score = answer_question("q", ("...", "o"), score_text)
+    assert pred == 1
+    assert score == pytest.approx(-1.0)
+
+
+@pytest.mark.parametrize("option", ["", "   ", "\t\n", "..."])
+def test_continuation_gain_empty_or_wordless_option_is_minus_infinity(option):
+    """Empty/whitespace/wordless options stay -inf; the old strip-only guard
+    let punctuation-only options through and produced a 0.0 gain."""
+    from pocket_eval.core import continuation_gain
+
+    score_text = _punct_dropping_score_text({"q": -2.0, "q o": -1.0, "o": -3.0})
+    assert continuation_gain(score_text, "q", option) == -math.inf
+
+
+def test_continuation_gain_unscoreable_question_degrades_not_invent():
+    """An adapter that cannot score the question must not invent a log-prob:
+    the gain degenerates to the option's unconditional mean."""
+    from pocket_eval.core import continuation_gain
+
+    score_text = _fake_score_text({"o": -3.0})
+    assert continuation_gain(score_text, "q", "o") == pytest.approx(-3.0)
+
+
+def test_plain_perplexity_error_on_option_propagates_out_of_continuation_gain():
+    """Only UnscoreableText is a policy decision. A plain PerplexityError from
+    the seam — e.g. NaN log-probs or an out-of-range token id — must propagate
+    rather than be downgraded to -inf or to an option-only fallback."""
+    from pocket_eval.core import continuation_gain
+
+    score_text = _plain_error_score_text({"q": -2.0, "q o": -1.0})
+    with pytest.raises(PerplexityError) as excinfo:
+        continuation_gain(score_text, "q", "o")
+    assert type(excinfo.value) is PerplexityError
+
+
+def test_plain_perplexity_error_on_continuation_propagates_without_fallback():
+    """A real anomaly on the full continuation must not be silently replaced by
+    the option-only fallback that used to swallow PerplexityError."""
+    from pocket_eval.core import continuation_gain
+
+    seen: list[str] = []
+
+    def score_text(text: str) -> float:
+        seen.append(text)
+        if text == "q o":
+            raise PerplexityError("non-finite log-probability in the full sequence")
+        return {"q": -2.0, "o": -3.0}[text]
+
+    with pytest.raises(PerplexityError, match="non-finite log-probability"):
+        continuation_gain(score_text, "q", "o")
+    assert seen == ["o", "q", "q o"]  # no option-only fallback after the anomaly
+
+
+def test_plain_perplexity_error_propagates_out_of_answer_question():
+    from pocket_eval.core import answer_question
+
+    score_text = _plain_error_score_text({"q": -2.0, "q o": -1.0})
+    with pytest.raises(PerplexityError) as excinfo:
+        answer_question("q", ("o",), score_text)
+    assert type(excinfo.value) is PerplexityError
+
+
+def test_unscoreable_option_is_minus_infinity_by_policy():
+    """The benign UnscoreableText case is still a policy decision: the option
+    cannot win, without pretending it scored zero."""
+    from pocket_eval.core import answer_question, continuation_gain
+
+    score_text = _fake_score_text(
+        {"q": -2.0, "q o": -1.0, "q o2": -0.5, "o2": -3.0}
+    )
+    assert continuation_gain(score_text, "q", "o") == -math.inf
+    pred, score = answer_question("q", ("o", "o2"), score_text)
+    assert pred == 1
+    assert score == pytest.approx(1.5)
+
+
+def test_non_latin_option_is_not_wordless_for_core_policy():
+    """core must not tokenize to decide wordlessness. WORD_RE is Latin-only, so
+    tokenize('日本語') == [], but a Unicode-aware adapter scores it fine; the
+    core must let the adapter decide and must not hand it -inf."""
+    from pocket_eval.core import continuation_gain
+
+    assert tokenize("日本語") == []  # the old core guard would have said wordless
+    score_text = _fake_score_text({"q": -2.0, "q 日本語": -1.0, "日本語": -3.0})
+    assert continuation_gain(score_text, "q", "日本語") == pytest.approx(1.0)
+
+
+def test_ngram_adapter_wordless_option_is_minus_infinity():
+    """The ngram seam raises UnscoreableText for a tokenless option, so the
+    shared policy still yields -inf instead of a 0.0 gain."""
+    assert LM.score_continuation("Flash loans must be repaid", "...") == -math.inf
+    assert LM.score_continuation("", "...") == -math.inf
+
+
+def test_hf_single_token_option_is_unscoreable_not_a_zero(monkeypatch):
+    """HF refuses sequences shorter than two tokens as a causal LM, so a
+    single-token option is UnscoreableText and the policy yields -inf rather
+    than a stand-in gain (origin/main scored single tokens)."""
+    hf, _, _ = _hf_with_stubs(monkeypatch)
+    assert hf.score_continuation("Which token standard?", "hi") == -math.inf
+
+
+def test_answer_question_raises_when_every_option_is_unscoreable(monkeypatch):
+    """HF one-token questions with single-token options used to return
+    (0, -inf) for every option — a confident-looking rank of an unanswerable
+    item. With every option -inf there is no ranked answer, so answer must
+    raise PerplexityError and let run_eval fail loudly."""
+    from pocket_eval.core import answer_question
+
+    hf, _, _ = _hf_with_stubs(monkeypatch)
+    with pytest.raises(PerplexityError, match="unscoreable"):
+        answer_question("hi", ("hi", "hey"), hf.score_text)
+
+
+def test_answer_question_raises_when_all_options_unscoreable_fake():
+    from pocket_eval.core import answer_question
+
+    with pytest.raises(PerplexityError, match="unscoreable"):
+        answer_question("q", ("o1", "o2"), _unscoreable_score_text({}))
+
+
+def test_best_option_raises_when_all_options_unscoreable():
+    from pocket_eval.core import best_option
+
+    with pytest.raises(PerplexityError, match="unscoreable"):
+        best_option("q", ("o1", "o2"), lambda q, o: -math.inf)
+
+
+def test_ngram_score_text_raises_unscoreable_for_tokenless_text():
+    """The ngram seam raises UnscoreableText (a PerplexityError) only for the
+    benign tokenless case; plain PerplexityError stays available for real
+    failures via mean_logprob/from_logprobs."""
+    with pytest.raises(UnscoreableText):
+        LM.score_text("...")
+    assert issubclass(UnscoreableText, PerplexityError)
+    with pytest.raises(PerplexityError):
+        LM.perplexity("...")  # public perplexity keeps the base-class contract
+
+
+def test_hf_nan_logprob_propagates_not_unscoreable(monkeypatch):
+    """A non-finite log-probability is a real model anomaly, not an
+    unanswerable option: it must escape score_text and
+    continuation_gain/answer_question as plain PerplexityError instead of
+    becoming -inf or the option-only fallback."""
+    hf, _, _ = _hf_with_stubs(monkeypatch)
+    real_logits = hf._logits
+
+    def nan_logits(ids):
+        rows = real_logits(ids)
+        rows[0] = [math.nan] * len(rows[0])
+        return rows
+
+    monkeypatch.setattr(hf, "_logits", nan_logits)
+    with pytest.raises(PerplexityError) as excinfo:
+        answer_question(
+            "Which token standard?", ("alpha one", "beta two"), hf.score_text
+        )
+    assert type(excinfo.value) is PerplexityError
+
+
+def test_score_text_refuses_a_one_token_sequence(monkeypatch):
+    """The causal adapter has no predecessor for a one-token sequence, so its
+    seam refuses it with UnscoreableText (a PerplexityError) instead of a
+    stand-in. The ngram adapter scores a single token through its unigram
+    (see below)."""
+    hf, _, _ = _hf_with_stubs(monkeypatch)
+    with pytest.raises(UnscoreableText) as excinfo:
+        hf.score_text("hi")
+    assert isinstance(excinfo.value, PerplexityError)
+
+
+def test_ngram_score_text_scores_a_single_token():
+    """The ngram adapter's unigram gives a single token a real unconditional
+    mean; this is what the empty-question degenerate gain needs."""
+    assert LM.score_text("hi") == pytest.approx(LM.mean_logprob(["hi"]), abs=1e-12)
+
+
+def test_ngram_score_text_is_mean_logprob_of_raw_text():
+    text = "Flash loans must be repaid in the same transaction"
+    assert LM.score_text(text) == pytest.approx(LM.mean_logprob(tokenize(text)), abs=1e-12)
+
+
+def test_ngram_single_token_option_empty_question_is_option_mean():
+    """origin/main scored a single-token option's unconditional mean when the
+    question was empty; the ngram seam must not turn that into -inf."""
+    option = "hi"
+    expected = LM.mean_logprob([option])
+    assert math.isfinite(expected)
+    assert LM.score_continuation("", option) == pytest.approx(expected)
+
+
+def test_ngram_single_token_option_unscoreable_question_is_option_mean():
+    """Same for a question with no word tokens (punctuation-only)."""
+    option = "hi"
+    assert LM.score_continuation("!!!", option) == pytest.approx(
+        LM.mean_logprob([option])
+    )
+
+
+def test_ngram_empty_question_multi_token_option_still_option_mean():
+    """The multi-token empty-question policy is unchanged."""
+    option = "hi there"
+    assert LM.score_continuation("", option) == pytest.approx(
+        LM.mean_logprob(tokenize(option))
+    )
+
+
+def test_hf_score_text_is_mean_logprob_of_raw_text(monkeypatch):
+    hf, tok, model = _hf_with_stubs(monkeypatch)
+    text = "Which token standard?"
+    ids = tok(text)["input_ids"][0]
+    assert hf.score_text(text) == pytest.approx(
+        _mean_logp_from_logits(model(ids), ids), abs=1e-12
+    )
+
+
+def test_both_adapters_answer_through_core_answer_question(monkeypatch):
+    """The public answer() is core.answer_question over the adapter's own
+    score_text — the same policy, two tokenizers."""
+    from pocket_eval.core import answer_question
+
+    hf, _, _ = _hf_with_stubs(monkeypatch, vocab=4096)
+    for adapter in (LM, hf):
+        for it in ITEMS[:4]:
+            pred, score = adapter.answer(it.question, it.options)
+            core_pred, core_score = answer_question(
+                it.question, it.options, adapter.score_text
+            )
+            assert pred == core_pred
+            assert score == pytest.approx(core_score, abs=1e-12)
+
+
+def test_empty_edges_are_one_policy_for_both_adapters(monkeypatch):
+    """Empty option -> -inf and empty question -> option mean, for the ngram
+    and HF adapters alike (the two copies used to disagree here)."""
+    from pocket_eval.core import continuation_gain
+
+    hf, _, _ = _hf_with_stubs(monkeypatch)
+    for adapter in (LM, hf):
+        assert (
+            continuation_gain(adapter.score_text, "Which token standard?", "")
+            == -math.inf
+        )
+        option = "ERC-20 is a token standard"
+        assert continuation_gain(adapter.score_text, "", option) == pytest.approx(
+            adapter.score_text(option), abs=1e-12
+        )
+
+
+def test_short_question_gets_no_fake_zero_stand_in(monkeypatch):
+    """A one-token question has no context for a causal LM, so it degrades
+    to the option's unconditional mean instead of subtracting a fake 0.0.
+    The ngram adapter can score the first token through its unigram, so it
+    returns the real difference of means."""
+    from pocket_eval.core import continuation_gain
+
+    hf, _, _ = _hf_with_stubs(monkeypatch)
+    option = "ERC-20 is a token standard"
+    assert continuation_gain(hf.score_text, "hi", option) == pytest.approx(
+        hf.score_text(option), abs=1e-12
+    )
+    assert continuation_gain(LM.score_text, "hi", option) == pytest.approx(
+        LM.mean_logprob(tokenize("hi " + option)) - LM.mean_logprob(tokenize("hi")),
+        abs=1e-12,
+    )
+
+
+def test_both_adapters_delegate_scoring_to_core(monkeypatch):
+    """The policy is core.continuation_gain; adapters only supply score_text."""
+    from pocket_eval import backends, core
+
+    answer_calls: list[str] = []
+    gain_calls: list[tuple[str, str]] = []
+    real_answer_question = backends.answer_question
+    real_gain = core.continuation_gain
+
+    def spy_answer_question(question, options, score_text):
+        answer_calls.append(question)
+        return real_answer_question(question, options, score_text)
+
+    def spy_gain(score_text, question, option):
+        gain_calls.append((question, option))
+        return real_gain(score_text, question, option)
+
+    monkeypatch.setattr(backends, "answer_question", spy_answer_question)
+    monkeypatch.setattr(core, "continuation_gain", spy_gain)
+    hf, _, _ = _hf_with_stubs(monkeypatch, vocab=4096)
+
+    LM.answer("Which token standard?", ("alpha one", "beta two", "gamma three", "delta four"))
+    hf.answer("Which token standard?", ("alpha one", "beta two", "gamma three", "delta four"))
+    assert answer_calls == ["Which token standard?"] * 2  # one core call per adapter
+    assert len(gain_calls) == 8  # 4 options x 2 adapters, all through core
+    assert all(q == "Which token standard?" for q, _ in gain_calls)
