@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import re
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Protocol, runtime_checkable
 
@@ -130,15 +131,72 @@ def perplexity_from_logprobs(logprobs: list[float]) -> float:
     return math.exp(-sum(logprobs) / len(logprobs))
 
 
+# Adapter seam: raw string -> mean per-token log-probability.
+#
+# Tokenization and the model live behind this callable, so core never sees a
+# token list and one call shape cannot hit two tokenizers. It must return a
+# mean log-probability (not a probability, not a log P(option | question)),
+# and it must raise PerplexityError for a sequence it cannot score as a
+# context rather than substitute a stand-in value.
+ScoreText = Callable[[str], float]
+
+
+def continuation_gain(
+    score_text: ScoreText,
+    question: str,
+    option: str,
+) -> float:
+    """Length-normalized continuation gain: mean log P(q + o) - mean log P(q).
+
+    A difference of means, explicitly not log P(option | question) and not a
+    probability; dividing by length counteracts the bias toward short options.
+    The score is built by the adapter from raw text, so this function holds
+    the whole policy once and every adapter inherits it.
+
+    Edges — one policy for every adapter:
+
+    - empty option (no visible text): ``-inf``. There is nothing to continue
+      with, so the option can never win.
+    - empty or otherwise unscoreable question: the gain degenerates to the
+      option's unconditional mean log-probability, because there is no
+      context to subtract. An adapter that cannot score a one-token sequence
+      (a causal LM has no predecessor) reports that with PerplexityError
+      rather than inventing a zero, which is what used to happen.
+
+    Unscoreable continuations (e.g. punctuation-only options) also yield
+    ``-inf`` instead of raising out of ``answer()``.
+    """
+    if not option.strip():
+        return -math.inf
+    try:
+        q_lp = score_text(question)
+    except PerplexityError:
+        # No scoreable context: the gain is the option's own mean log-prob.
+        try:
+            return score_text(option)
+        except PerplexityError:
+            return -math.inf
+    try:
+        full_lp = score_text(f"{question} {option}")
+    except PerplexityError:
+        # The continuation itself is unscoreable: it cannot win.
+        return -math.inf
+    return full_lp - q_lp
+
+
 def best_option(question: str, options: tuple[str, ...], score_continuation) -> tuple[int, float]:
     """Pick the option a scorer rates as the most likely continuation.
 
     ``score_continuation(question, option)`` receives the raw strings and
     returns a length-normalized continuation gain — a difference of means,
-    not a log-probability (see the adapters). Tokenization is the scorer's
-    job, so the selector does not re-tokenize behind the adapter's back and
-    one call shape cannot hit two tokenizers. Returns
+    not a log-probability (see ``continuation_gain``). Tokenization is the
+    scorer's job, so the selector does not re-tokenize behind the adapter's
+    back and one call shape cannot hit two tokenizers. Returns
     ``(option_index, score)`` — ties resolved by lowest index.
+
+    This is the raw-string seam: adapters pass a raw-string callable, never a
+    token list. ``answer_question`` is the policy wrapper that builds that
+    callable from an adapter's ``score_text``.
     """
     best_i, best_score = 0, -math.inf
     for i, opt in enumerate(options):
@@ -146,6 +204,26 @@ def best_option(question: str, options: tuple[str, ...], score_continuation) -> 
         if s > best_score:
             best_i, best_score = i, s
     return best_i, best_score
+
+
+def answer_question(
+    question: str,
+    options: tuple[str, ...],
+    score_text: ScoreText,
+) -> tuple[int, float]:
+    """Answer one QA item with the shared continuation-gain policy.
+
+    *score_text* is the adapter's raw-string seam (mean log-probability of one
+    string, adapter-owned tokenization); the difference of means, the empty
+    option/question handling, and the tie rule all live here, so every
+    backend scores QA identically. Returns ``(option_index, score)`` — the
+    same pair shape as ``Backend.answer``.
+    """
+    return best_option(
+        question,
+        options,
+        lambda q, o: continuation_gain(score_text, q, o),
+    )
 
 
 @dataclass

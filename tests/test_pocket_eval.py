@@ -740,7 +740,11 @@ def _mean_logp_from_logits(logits: list[list[float]], ids: list[int]) -> float:
     return total / (len(ids) - 1)
 
 
-def _hf_with_stubs(monkeypatch, preferred_final: set[int] | None = None):
+def _hf_with_stubs(
+    monkeypatch,
+    preferred_final: set[int] | None = None,
+    vocab: int = 64,
+):
     """HFModel with the tokenizer and model edges replaced by fakes.
 
     torch/transformers are unavailable, so the two edges that need them are
@@ -748,7 +752,7 @@ def _hf_with_stubs(monkeypatch, preferred_final: set[int] | None = None):
     subtraction, ranking, the corpus denominator) is the real code.
     """
     tok = _FakeTokenizer()
-    model = _ScriptedModel()
+    model = _ScriptedModel(vocab)
     if preferred_final is not None:
         model.preferred_final = preferred_final
     hf = HFModel("x/y")
@@ -848,3 +852,144 @@ def test_hf_corpus_denominator_excludes_padding(monkeypatch):
     # 5; counting pads would be 6.
     assert score.tokens == shifted_token_count(seen["labels"]) == 3
     assert score.perplexity == pytest.approx(math.exp(2.5))
+
+
+# ------------------------------------------------- continuation-gain policy (core)
+def _fake_score_text(table: dict[str, float]):
+    """Adapter stand-in: raw string -> mean log-prob from a fixed table."""
+
+    def score_text(text: str) -> float:
+        if text not in table:
+            raise PerplexityError(f"not scoreable: {text!r}")
+        return table[text]
+
+    return score_text
+
+
+def test_continuation_gain_is_joint_mean_minus_question_mean():
+    """The policy lives in core: one difference of means, no adapter copy."""
+    from pocket_eval.core import continuation_gain
+
+    score_text = _fake_score_text({"q o": -1.0, "q": -2.0, "o": -3.0})
+    assert continuation_gain(score_text, "q", "o") == pytest.approx(1.0)
+
+
+def test_continuation_gain_empty_question_falls_back_to_option_mean():
+    from pocket_eval.core import continuation_gain
+
+    score_text = _fake_score_text({"o": -3.0})
+    assert continuation_gain(score_text, "", "o") == pytest.approx(-3.0)
+
+
+def test_continuation_gain_empty_option_is_minus_infinity():
+    from pocket_eval.core import continuation_gain
+
+    score_text = _fake_score_text({"q": -2.0})
+    assert continuation_gain(score_text, "q", "") == -math.inf
+
+
+def test_continuation_gain_unscoreable_question_degrades_not_invent():
+    """An adapter that cannot score the question must not invent a log-prob:
+    the gain degenerates to the option's unconditional mean."""
+    from pocket_eval.core import continuation_gain
+
+    score_text = _fake_score_text({"o": -3.0})
+    assert continuation_gain(score_text, "q", "o") == pytest.approx(-3.0)
+
+
+def test_score_text_refuses_a_one_token_sequence(monkeypatch):
+    """No stand-in log-prob for an unscoreable sequence: an adapter says so
+    instead of pretending a single token has a predecessor."""
+    hf, _, _ = _hf_with_stubs(monkeypatch)
+    with pytest.raises(PerplexityError):
+        LM.score_text("hi")
+    with pytest.raises(PerplexityError):
+        hf.score_text("hi")
+
+
+def test_ngram_score_text_is_mean_logprob_of_raw_text():
+    text = "Flash loans must be repaid in the same transaction"
+    assert LM.score_text(text) == pytest.approx(LM.mean_logprob(tokenize(text)), abs=1e-12)
+
+
+def test_hf_score_text_is_mean_logprob_of_raw_text(monkeypatch):
+    hf, tok, model = _hf_with_stubs(monkeypatch)
+    text = "Which token standard?"
+    ids = tok(text)["input_ids"][0]
+    assert hf.score_text(text) == pytest.approx(
+        _mean_logp_from_logits(model(ids), ids), abs=1e-12
+    )
+
+
+def test_both_adapters_answer_through_core_answer_question(monkeypatch):
+    """The public answer() is core.answer_question over the adapter's own
+    score_text — the same policy, two tokenizers."""
+    from pocket_eval.core import answer_question
+
+    hf, _, _ = _hf_with_stubs(monkeypatch, vocab=4096)
+    for adapter in (LM, hf):
+        for it in ITEMS[:4]:
+            pred, score = adapter.answer(it.question, it.options)
+            core_pred, core_score = answer_question(
+                it.question, it.options, adapter.score_text
+            )
+            assert pred == core_pred
+            assert score == pytest.approx(core_score, abs=1e-12)
+
+
+def test_empty_edges_are_one_policy_for_both_adapters(monkeypatch):
+    """Empty option -> -inf and empty question -> option mean, for the ngram
+    and HF adapters alike (the two copies used to disagree here)."""
+    from pocket_eval.core import continuation_gain
+
+    hf, _, _ = _hf_with_stubs(monkeypatch)
+    for adapter in (LM, hf):
+        assert (
+            continuation_gain(adapter.score_text, "Which token standard?", "")
+            == -math.inf
+        )
+        option = "ERC-20 is a token standard"
+        assert continuation_gain(adapter.score_text, "", option) == pytest.approx(
+            adapter.score_text(option), abs=1e-12
+        )
+
+
+def test_short_question_gets_no_fake_zero_stand_in(monkeypatch):
+    """A one-token question has no context: both adapters degrade to the
+    option's unconditional mean instead of subtracting a fake 0.0."""
+    from pocket_eval.core import continuation_gain
+
+    hf, _, _ = _hf_with_stubs(monkeypatch)
+    option = "ERC-20 is a token standard"
+    for adapter in (LM, hf):
+        assert continuation_gain(adapter.score_text, "hi", option) == pytest.approx(
+            adapter.score_text(option), abs=1e-12
+        )
+
+
+def test_both_adapters_delegate_scoring_to_core(monkeypatch):
+    """The policy is core.continuation_gain; adapters only supply score_text."""
+    from pocket_eval import backends, core
+
+    answer_calls: list[str] = []
+    gain_calls: list[tuple[str, str]] = []
+    real_answer_question = backends.answer_question
+    real_gain = core.continuation_gain
+
+    def spy_answer_question(question, options, score_text):
+        answer_calls.append(question)
+        return real_answer_question(question, options, score_text)
+
+    def spy_gain(score_text, question, option):
+        gain_calls.append((question, option))
+        return real_gain(score_text, question, option)
+
+    monkeypatch.setattr(backends, "answer_question", spy_answer_question)
+    monkeypatch.setattr(core, "continuation_gain", spy_gain)
+    hf, _, _ = _hf_with_stubs(monkeypatch, vocab=4096)
+
+    LM.answer("Which token standard?", ("a", "b", "c", "d"))
+    hf.answer("Which token standard?", ("a", "b", "c", "d"))
+    assert answer_calls == ["Which token standard?"] * 2  # one core call per adapter
+    assert len(gain_calls) == 8  # 4 options x 2 adapters, all through core
+    assert all(q == "Which token standard?" for q, _ in gain_calls)

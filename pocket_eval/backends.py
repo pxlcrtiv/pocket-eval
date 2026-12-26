@@ -13,7 +13,15 @@ from __future__ import annotations
 import math
 import random
 
-from .core import Backend, CorpusScore, PerplexityError, average_logprob, tokenize
+from .core import (
+    Backend,
+    CorpusScore,
+    PerplexityError,
+    answer_question,
+    average_logprob,
+    continuation_gain,
+    tokenize,
+)
 
 UNKNOWN = "<unk>"
 
@@ -78,31 +86,34 @@ class NgramLM:
         m = self.mean_logprob(toks)
         return math.exp(-m)
 
+    def score_text(self, text: str) -> float:
+        """Mean per-token log-probability of one raw string.
+
+        The adapter-owned seam: tokenization and the log-prob loop live here,
+        so ``core.continuation_gain`` receives raw text and never a token list.
+        A sequence needs at least two tokens to be scored as a context (one
+        token has no predecessor), and unscoreable input raises
+        PerplexityError instead of returning a stand-in value.
+        """
+        tokens = tokenize(text)
+        if len(tokens) < 2:
+            raise PerplexityError(
+                "cannot score a sequence shorter than two tokens as a context"
+            )
+        return self.mean_logprob(tokens)
+
     def score_continuation(self, question: str, option: str) -> float:
         """Length-normalized continuation gain for raw text.
 
-        ``mean log P(question + option) - mean log P(question)``: a difference
-        of means, explicitly not log P(option | question) and not a
-        probability. Dividing by length counteracts the bias toward short
-        options. The raw strings are tokenized once here, so this adapter
-        owns its tokenizer and the selector passes no token lists.
+        The policy lives in ``core.continuation_gain`` and is shared by every
+        adapter; this is the raw-string convenience ``best_option`` expects.
         """
-        q_tokens = tokenize(question)
-        opt_tokens = tokenize(option)
-        if not opt_tokens:
-            return -math.inf
-        if not q_tokens:
-            return self.mean_logprob(opt_tokens)
-        full = self.mean_logprob(q_tokens + opt_tokens)
-        q_only = self.mean_logprob(q_tokens)
-        return full - q_only
+        return continuation_gain(self.score_text, question, option)
 
     def answer(self, question: str, options: tuple[str, ...]) -> tuple[int, float]:
         """Answer one QA item: the option this LM rates as the most likely
-        continuation of the question. See ``core.best_option``."""
-        from .core import best_option
-
-        return best_option(question, options, self.score_continuation)
+        continuation of the question. See ``core.answer_question``."""
+        return answer_question(question, options, self.score_text)
 
     def score_corpus(self, corpus: list[str]) -> CorpusScore:
         """Perplexity of the whole corpus plus the token count it was scored over.
@@ -312,26 +323,33 @@ class HFModel:
             raise PerplexityError("model returned a non-positive loss; cannot compute perplexity")
         return math.exp(loss), total_tokens
 
+    def score_text(self, text: str) -> float:
+        """Mean per-token log-probability of one raw string.
+
+        The tokenizer and the model both live here, behind the raw-text seam
+        ``core.continuation_gain`` consumes: no token list is re-joined and
+        re-tokenized, and an unscoreable sequence raises instead of getting a
+        stand-in log-prob.
+        """
+        self._load()
+        ids = self._encode(text)
+        if len(ids) < 2:
+            raise PerplexityError(
+                "cannot score a sequence shorter than two tokens as a context"
+            )
+        return mean_logprob_from_logits(self._logits(ids), ids)
+
     def score_continuation(self, question: str, option: str) -> float:
         """Length-normalized continuation gain for raw text.
 
-        ``mean log P(question + option) - mean log P(question)`` — a difference
-        of means, explicitly not log P(option | question) and not a probability.
-        The raw strings are tokenized once each, so the HF tokenizer owns its
-        own input type and no token list is re-joined and re-tokenized.
+        The policy lives in ``core.continuation_gain`` and is shared by every
+        adapter; this is the raw-string convenience ``best_option`` expects.
         """
-        self._load()
-        q_ids = self._encode(question)
-        full_ids = self._encode(f"{question} {option}" if question else option)
-        q_lp = mean_logprob_from_logits(self._logits(q_ids), q_ids) if len(q_ids) >= 2 else 0.0
-        full_lp = mean_logprob_from_logits(self._logits(full_ids), full_ids)
-        return full_lp - q_lp
+        return continuation_gain(self.score_text, question, option)
 
     def answer(self, question: str, options: tuple[str, ...]) -> tuple[int, float]:
         """Answer one QA item by scoring each option's continuation."""
-        from .core import best_option
-
-        return best_option(question, options, self.score_continuation)
+        return answer_question(question, options, self.score_text)
 
     def score_corpus(self, corpus: list[str]) -> CorpusScore:
         """Corpus perplexity and scored-token count from the model's own loss.
