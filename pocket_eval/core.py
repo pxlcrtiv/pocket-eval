@@ -155,8 +155,8 @@ def continuation_gain(
 
     Edges — one policy for every adapter:
 
-    - empty option (no visible text): ``-inf``. There is nothing to continue
-      with, so the option can never win.
+    - empty or wordless option (no visible text or no word tokens): ``-inf``.
+      There is nothing to continue with, so the option can never win.
     - empty or otherwise unscoreable question: the gain degenerates to the
       option's unconditional mean log-probability, because there is no
       context to subtract. An adapter that cannot score a one-token sequence
@@ -166,7 +166,7 @@ def continuation_gain(
     Unscoreable continuations (e.g. punctuation-only options) also yield
     ``-inf`` instead of raising out of ``answer()``.
     """
-    if not option.strip():
+    if not tokenize(option):
         return -math.inf
     try:
         q_lp = score_text(question)

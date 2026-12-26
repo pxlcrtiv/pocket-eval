@@ -866,6 +866,22 @@ def _fake_score_text(table: dict[str, float]):
     return score_text
 
 
+def _punct_dropping_score_text(table: dict[str, float]):
+    """Adapter stand-in that ignores punctuation-only fragments.
+
+    A tokenizer drops "..." entirely, so "q ..." scores as the question
+    alone; this mimics that seam behavior for the wordless-option edge.
+    """
+
+    def score_text(text: str) -> float:
+        key = " ".join(tokenize(text))
+        if key not in table:
+            raise PerplexityError(f"not scoreable: {text!r}")
+        return table[key]
+
+    return score_text
+
+
 def test_continuation_gain_is_joint_mean_minus_question_mean():
     """The policy lives in core: one difference of means, no adapter copy."""
     from pocket_eval.core import continuation_gain
@@ -888,6 +904,48 @@ def test_continuation_gain_empty_option_is_minus_infinity():
     assert continuation_gain(score_text, "q", "") == -math.inf
 
 
+def test_continuation_gain_punctuation_only_option_is_minus_infinity():
+    """A punctuation-only option has no word tokens: it cannot be a
+    continuation even when the question is scoreable. The old strip-only
+    guard let it through and produced a 0.0 gain."""
+    from pocket_eval.core import continuation_gain
+
+    score_text = _punct_dropping_score_text({"q": -2.0, "q o": -1.0, "o": -3.0})
+    assert continuation_gain(score_text, "q", "...") == -math.inf
+
+
+def test_punctuation_only_option_cannot_win_best_option():
+    """The wordless option must not win against a valid continuation. The
+    valid option's gain is negative here, so the old 0.0 would win."""
+    from pocket_eval.core import best_option, continuation_gain
+
+    score_text = _punct_dropping_score_text({"q": -2.0, "q o": -3.0, "o": -4.0})
+    pred, score = best_option(
+        "q", ("...", "o"), lambda q, o: continuation_gain(score_text, q, o)
+    )
+    assert pred == 1
+    assert score == pytest.approx(-1.0)
+
+
+def test_punctuation_only_option_cannot_win_answer_question():
+    from pocket_eval.core import answer_question
+
+    score_text = _punct_dropping_score_text({"q": -2.0, "q o": -3.0, "o": -4.0})
+    pred, score = answer_question("q", ("...", "o"), score_text)
+    assert pred == 1
+    assert score == pytest.approx(-1.0)
+
+
+@pytest.mark.parametrize("option", ["", "   ", "\t\n", "..."])
+def test_continuation_gain_empty_or_wordless_option_is_minus_infinity(option):
+    """Empty/whitespace/wordless options stay -inf; the old strip-only guard
+    let punctuation-only options through and produced a 0.0 gain."""
+    from pocket_eval.core import continuation_gain
+
+    score_text = _punct_dropping_score_text({"q": -2.0, "q o": -1.0, "o": -3.0})
+    assert continuation_gain(score_text, "q", option) == -math.inf
+
+
 def test_continuation_gain_unscoreable_question_degrades_not_invent():
     """An adapter that cannot score the question must not invent a log-prob:
     the gain degenerates to the option's unconditional mean."""
@@ -898,18 +956,48 @@ def test_continuation_gain_unscoreable_question_degrades_not_invent():
 
 
 def test_score_text_refuses_a_one_token_sequence(monkeypatch):
-    """No stand-in log-prob for an unscoreable sequence: an adapter says so
-    instead of pretending a single token has a predecessor."""
+    """The causal adapter has no predecessor for a one-token sequence, so its
+    seam refuses it with PerplexityError instead of a stand-in. The ngram
+    adapter scores a single token through its unigram (see below)."""
     hf, _, _ = _hf_with_stubs(monkeypatch)
     with pytest.raises(PerplexityError):
-        LM.score_text("hi")
-    with pytest.raises(PerplexityError):
         hf.score_text("hi")
+
+
+def test_ngram_score_text_scores_a_single_token():
+    """The ngram adapter's unigram gives a single token a real unconditional
+    mean; this is what the empty-question degenerate gain needs."""
+    assert LM.score_text("hi") == pytest.approx(LM.mean_logprob(["hi"]), abs=1e-12)
 
 
 def test_ngram_score_text_is_mean_logprob_of_raw_text():
     text = "Flash loans must be repaid in the same transaction"
     assert LM.score_text(text) == pytest.approx(LM.mean_logprob(tokenize(text)), abs=1e-12)
+
+
+def test_ngram_single_token_option_empty_question_is_option_mean():
+    """origin/main scored a single-token option's unconditional mean when the
+    question was empty; the ngram seam must not turn that into -inf."""
+    option = "hi"
+    expected = LM.mean_logprob([option])
+    assert math.isfinite(expected)
+    assert LM.score_continuation("", option) == pytest.approx(expected)
+
+
+def test_ngram_single_token_option_unscoreable_question_is_option_mean():
+    """Same for a question with no word tokens (punctuation-only)."""
+    option = "hi"
+    assert LM.score_continuation("!!!", option) == pytest.approx(
+        LM.mean_logprob([option])
+    )
+
+
+def test_ngram_empty_question_multi_token_option_still_option_mean():
+    """The multi-token empty-question policy is unchanged."""
+    option = "hi there"
+    assert LM.score_continuation("", option) == pytest.approx(
+        LM.mean_logprob(tokenize(option))
+    )
 
 
 def test_hf_score_text_is_mean_logprob_of_raw_text(monkeypatch):
@@ -955,16 +1043,21 @@ def test_empty_edges_are_one_policy_for_both_adapters(monkeypatch):
 
 
 def test_short_question_gets_no_fake_zero_stand_in(monkeypatch):
-    """A one-token question has no context: both adapters degrade to the
-    option's unconditional mean instead of subtracting a fake 0.0."""
+    """A one-token question has no context for a causal LM, so it degrades
+    to the option's unconditional mean instead of subtracting a fake 0.0.
+    The ngram adapter can score the first token through its unigram, so it
+    returns the real difference of means."""
     from pocket_eval.core import continuation_gain
 
     hf, _, _ = _hf_with_stubs(monkeypatch)
     option = "ERC-20 is a token standard"
-    for adapter in (LM, hf):
-        assert continuation_gain(adapter.score_text, "hi", option) == pytest.approx(
-            adapter.score_text(option), abs=1e-12
-        )
+    assert continuation_gain(hf.score_text, "hi", option) == pytest.approx(
+        hf.score_text(option), abs=1e-12
+    )
+    assert continuation_gain(LM.score_text, "hi", option) == pytest.approx(
+        LM.mean_logprob(tokenize("hi " + option)) - LM.mean_logprob(tokenize("hi")),
+        abs=1e-12,
+    )
 
 
 def test_both_adapters_delegate_scoring_to_core(monkeypatch):
