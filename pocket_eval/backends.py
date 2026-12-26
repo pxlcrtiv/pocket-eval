@@ -17,6 +17,7 @@ from .core import (
     Backend,
     CorpusScore,
     PerplexityError,
+    UnscoreableText,
     answer_question,
     average_logprob,
     continuation_gain,
@@ -92,12 +93,12 @@ class NgramLM:
         The adapter-owned seam: tokenization and the log-prob loop live here,
         so ``core.continuation_gain`` receives raw text and never a token list.
         A single token has a well-defined unconditional mean (the unigram), so
-        it is scoreable; empty input raises PerplexityError instead of
-        returning a stand-in value.
+        it is scoreable; a tokenless string raises UnscoreableText (a
+        PerplexityError) instead of returning a stand-in value.
         """
         tokens = tokenize(text)
         if not tokens:
-            raise PerplexityError("text contains no tokenizable words")
+            raise UnscoreableText("text contains no tokenizable words")
         return self.mean_logprob(tokens)
 
     def score_continuation(self, question: str, option: str) -> float:
@@ -179,7 +180,10 @@ def mean_logprob_from_logits(logits: list[list[float]], ids: list[int]) -> float
 
     Position ``i`` of ``logits`` predicts token ``i + 1``, so the mean covers
     ``len(ids) - 1`` transitions — the same denominator a causal LM loss uses.
-    Raises ``PerplexityError`` when there is nothing to score.
+    Raises plain ``PerplexityError`` (deliberately NOT UnscoreableText) when
+    there is nothing to score, an id is out of range, or a log-probability is
+    non-finite: those are real model anomalies, not benign unscoreable inputs,
+    so ``core.continuation_gain`` must propagate them.
     """
     if len(ids) < 2:
         raise PerplexityError("cannot score a sequence shorter than two tokens")
@@ -327,12 +331,13 @@ class HFModel:
         The tokenizer and the model both live here, behind the raw-text seam
         ``core.continuation_gain`` consumes: no token list is re-joined and
         re-tokenized, and an unscoreable sequence raises instead of getting a
-        stand-in log-prob.
+        stand-in log-prob. Sequences shorter than two tokens are the benign
+        causal-LM case (no predecessor), so they raise UnscoreableText.
         """
         self._load()
         ids = self._encode(text)
         if len(ids) < 2:
-            raise PerplexityError(
+            raise UnscoreableText(
                 "cannot score a sequence shorter than two tokens as a context"
             )
         return mean_logprob_from_logits(self._logits(ids), ids)
