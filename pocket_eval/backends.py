@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import math
 import random
+from collections.abc import Sequence
+from typing import Protocol
 
 from .core import (
     Backend,
@@ -222,26 +224,53 @@ def shifted_token_count(labels: list[list[int]]) -> int:
     return sum(1 for row in labels for token in row[1:] if token != -100)
 
 
-class HFModel:
-    """Optional Hugging Face causal-LM backend (CPU, keyless, small models).
+class ModelRuntime(Protocol):
+    """The tokenizer+model edge behind HFModel — the only seam that hides
+    transformers from the adapter.
 
-    Importing transformers is deferred so the default install needs nothing
-    beyond the stdlib; ``transformers`` is only required when this backend is
-    actually used.
+    - ``encode``: tokenize raw text(s) into padded input ids and attention
+      masks (one row per string; padding/truncation are the runtime's business)
+    - ``logits``: causal model logits for one id sequence; row i predicts
+      ids[i + 1] (the shift stays in the adapter's math)
+    - ``loss``: the model's cross-entropy over labels (pads as -100)
     """
 
-    DEFAULT_MODEL = "sshleifer/tiny-gpt2"
+    def encode(
+        self, texts: str | Sequence[str], *, truncate: bool = False
+    ) -> tuple[list[list[int]], list[list[int]]]:
+        """Tokenize one or more raw strings into padded ids + attention masks."""
+        ...
 
-    def __init__(self, model_id: str | None = None, max_length: int = 512):
-        self.name = model_id or self.DEFAULT_MODEL
-        self.seed: int | None = None
-        self.model_id = model_id or self.DEFAULT_MODEL
+    def logits(self, ids: list[int]) -> list[list[float]]:
+        """Logits for one id sequence, rows i predicting ids[i + 1]."""
+        ...
+
+    def loss(
+        self,
+        input_ids: list[list[int]],
+        attention_mask: list[list[int]],
+        labels: list[list[int]],
+    ) -> float:
+        """The model's cross-entropy over the given labels."""
+        ...
+
+
+class TransformersRuntime:
+    """Lazy Transformers tokenizer+model edge for HFModel.
+
+    Imported on first use so the default install needs nothing beyond the
+    stdlib; inject a scripted runtime through ``HFModel``'s constructor to run
+    offline with no transformers/torch.
+    """
+
+    def __init__(self, model_id: str, max_length: int = 512):
+        self.model_id = model_id
         self.max_length = max_length
-        self._model = None
         self._tok = None
+        self._model = None
 
     def _load(self) -> None:
-        if self._model is not None:
+        if self._model is not None and self._tok is not None:
             return
         try:
             import transformers
@@ -261,33 +290,41 @@ class HFModel:
                 f"failed to load model {self.model_id!r} (offline? wrong id?): {exc}"
             ) from exc
 
-    def _encode(self, text: str) -> list[int]:
-        """Tokenize one raw string (the tokenizer edge).
+    def encode(
+        self,
+        texts: str | Sequence[str],
+        *,
+        truncate: bool = False,
+    ) -> tuple[list[list[int]], list[list[int]]]:
+        self._load()
+        tok = self._tok
+        assert tok is not None
+        if tok.pad_token is None:
+            tok.pad_token = tok.eos_token
+        batch = [texts] if isinstance(texts, str) else list(texts)
+        enc = tok(batch, truncation=truncate, max_length=self.max_length, padding=True)
+        input_ids = [[int(token) for token in row] for row in enc["input_ids"]]
+        attention_mask = [[int(mask) for mask in row] for row in enc["attention_mask"]]
+        return input_ids, attention_mask
 
-        Returns plain ids so the scoring math stays free of tensor types; a
-        single string is encoded as one row, matching the tokenizer's batch-of-one
-        output.
-        """
-        enc = self._tok(text)["input_ids"]
-        first = enc[0] if enc and isinstance(enc[0], (list, tuple)) else enc
-        return [int(token) for token in first]
-
-    def _logits(self, ids: list[int]) -> list[list[float]]:
-        """Model logits for one token-id sequence (the model edge)."""
+    def logits(self, ids: list[int]) -> list[list[float]]:
+        self._load()
         torch = _require_torch()
+        assert self._model is not None
         with torch.no_grad():
             out = self._model(torch.tensor([ids]))
         # causal shift: row i predicts token i + 1, so the last row is unused
         return out.logits[0, :-1, :].tolist()
 
-    def _model_loss(
+    def loss(
         self,
         input_ids: list[list[int]],
         attention_mask: list[list[int]],
         labels: list[list[int]],
     ) -> float:
-        """The model's cross-entropy loss over the given labels (torch edge)."""
+        self._load()
         torch = _require_torch()
+        assert self._model is not None
         with torch.no_grad():
             out = self._model(
                 input_ids=torch.tensor(input_ids),
@@ -295,6 +332,36 @@ class HFModel:
                 labels=torch.tensor(labels),
             )
         return float(out.loss.item())
+
+
+class HFModel:
+    """Optional Hugging Face causal-LM backend (CPU, keyless, small models).
+
+    Importing transformers is deferred so the default install needs nothing
+    beyond the stdlib; ``transformers`` is only required when this backend is
+    used. The tokenizer/model edge is a ``ModelRuntime``: the default
+    ``TransformersRuntime`` is lazy, and a runtime can be injected through the
+    constructor — which is how the tests run the adapter offline with scripted
+    logits/loss instead of reaching into privates. ``max_length`` configures
+    the default runtime's tokenization; an injected runtime owns its settings.
+    """
+
+    DEFAULT_MODEL = "sshleifer/tiny-gpt2"
+
+    def __init__(
+        self,
+        model_id: str | None = None,
+        runtime: ModelRuntime | None = None,
+        max_length: int = 512,
+    ):
+        self.name = model_id or self.DEFAULT_MODEL
+        self.seed: int | None = None
+        self.model_id = model_id or self.DEFAULT_MODEL
+        self.max_length = max_length
+        if runtime is None:
+            self._runtime = TransformersRuntime(self.model_id, max_length=max_length)
+        else:
+            self._runtime = runtime
 
     def corpus_perplexity(self, corpus_docs: list[str]) -> tuple[float, int]:
         """Corpus perplexity via the model's own cross-entropy loss.
@@ -304,23 +371,12 @@ class HFModel:
         drops the first position of each sequence and pad positions are
         ignored by the loss.
         """
-        self._load()
-        tok = self._tok
-        if tok.pad_token is None:
-            tok.pad_token = tok.eos_token
-        enc = tok(
-            corpus_docs,
-            truncation=True,
-            max_length=self.max_length,
-            padding=True,
-        )
-        input_ids = [[int(token) for token in row] for row in enc["input_ids"]]
-        attention_mask = [[int(mask) for mask in row] for row in enc["attention_mask"]]
+        input_ids, attention_mask = self._runtime.encode(corpus_docs, truncate=True)
         labels = masked_labels(input_ids, attention_mask)
         total_tokens = shifted_token_count(labels)
         if total_tokens == 0:
             raise PerplexityError("corpus contains no scoreable tokens")
-        loss = self._model_loss(input_ids, attention_mask, labels)
+        loss = self._runtime.loss(input_ids, attention_mask, labels)
         if loss <= 0:
             raise PerplexityError("model returned a non-positive loss; cannot compute perplexity")
         return math.exp(loss), total_tokens
@@ -328,19 +384,18 @@ class HFModel:
     def score_text(self, text: str) -> float:
         """Mean per-token log-probability of one raw string.
 
-        The tokenizer and the model both live here, behind the raw-text seam
-        ``core.continuation_gain`` consumes: no token list is re-joined and
-        re-tokenized, and an unscoreable sequence raises instead of getting a
-        stand-in log-prob. Sequences shorter than two tokens are the benign
-        causal-LM case (no predecessor), so they raise UnscoreableText.
+        The tokenizer and the model both live behind the runtime seam, which
+        is what ``core.continuation_gain`` consumes: no token list is
+        re-joined and re-tokenized, and an unscoreable sequence raises
+        instead of getting a stand-in log-prob. Sequences shorter than two
+        tokens are the benign causal-LM case (no predecessor), so they raise
+        UnscoreableText.
         """
-        self._load()
-        ids = self._encode(text)
+        input_ids, _ = self._runtime.encode([text])
+        ids = input_ids[0]
         if len(ids) < 2:
-            raise UnscoreableText(
-                "cannot score a sequence shorter than two tokens as a context"
-            )
-        return mean_logprob_from_logits(self._logits(ids), ids)
+            raise UnscoreableText("cannot score a sequence shorter than two tokens as a context")
+        return mean_logprob_from_logits(self._runtime.logits(ids), ids)
 
     def score_continuation(self, question: str, option: str) -> float:
         """Length-normalized continuation gain for raw text.
