@@ -232,16 +232,31 @@ def test_cli_corpus_command(capsys):
 
 
 def test_cli_hf_backend_graceful_without_transformers(monkeypatch, capsys):
-    from pocket_eval import backends
+    """The HF backend reports a missing optional dependency instead of a
+    traceback — the default runtime imports transformers lazily and fails
+    closed when it is absent."""
+    import sys
+
     from pocket_eval.cli import main
 
-    def boom(self):
-        raise RuntimeError("The 'huggingface' backend needs the optional dependency")
-
-    monkeypatch.setattr(backends.HFModel, "_load", boom)
+    monkeypatch.setitem(sys.modules, "transformers", None)
     assert main(["qa", "--backend", "huggingface"]) == 1
     err = capsys.readouterr().err
     assert "huggingface" in err
+    assert "optional dependency" in err
+
+
+def test_transformers_runtime_reports_missing_optional_dependency(monkeypatch):
+    """The default runtime is lazy and converts a missing install into the
+    optional-dependency error callers expect, rather than ImportError."""
+    import sys
+
+    from pocket_eval.backends import TransformersRuntime
+
+    monkeypatch.setitem(sys.modules, "transformers", None)
+    runtime = TransformersRuntime("x/y")
+    with pytest.raises(RuntimeError, match="optional dependency"):
+        runtime.encode(["a b"])
 
 
 def test_cli_demo_json_valid(capsys):
@@ -605,13 +620,15 @@ def test_random_adapter_exposes_seed_note_and_no_corpus_score():
     assert rb.report_notes() == ["random baseline: uniform chance floor (seeded, deterministic)"]
 
 
-def test_hf_adapter_score_corpus_reports_model_token_count(monkeypatch):
+def test_hf_adapter_score_corpus_reports_model_token_count():
     from pocket_eval.backends import HFModel
     from pocket_eval.core import CorpusScore
 
-    monkeypatch.setattr(HFModel, "corpus_perplexity", lambda self, docs: (2.5, 11))
-    hf = HFModel("x/y")
-    assert hf.score_corpus(["a"]) == CorpusScore(perplexity=2.5, tokens=11)
+    runtime = _ScriptedRuntime(_FakeTokenizer(), loss_value=math.log(2.5))
+    hf = HFModel("x/y", runtime=runtime)
+    # 12 tokens in one doc: 11 shifted positions, the loss denominator
+    docs = ["a b c d e f g h i j k l"]
+    assert hf.score_corpus(docs) == CorpusScore(perplexity=2.5, tokens=11)
     assert hf.seed is None
     assert hf.report_notes() == []
 
@@ -693,7 +710,13 @@ def test_heuristic_beats_true_logp_and_the_gap_is_pinned():
 
 # ------------------------------------------------- HF stub seam (no torch)
 class _FakeTokenizer:
-    """Word-level stand-in for an HF tokenizer; records every text it sees."""
+    """Word-level stand-in for an HF tokenizer; records every text it sees.
+
+    Accepts a single string or a batch and returns batch-shaped output
+    (``input_ids``/``attention_mask`` padded to a common width), like a fast
+    tokenizer. ``truncate``/``max_length`` mirror the runtime contract so a
+    test can pin what HFModel asks the tokenizer to do.
+    """
 
     def __init__(self) -> None:
         self.texts: list[str] = []
@@ -704,10 +727,26 @@ class _FakeTokenizer:
             self.vocab[token] = len(self.vocab) + 1  # 0 stays pad
         return self.vocab[token]
 
-    def __call__(self, text: str, **kwargs) -> dict:
-        self.texts.append(text)
-        ids = [self._id(tok) for tok in re.findall(r"[a-z0-9]+(?:'[a-z0-9]+)?|-", text.lower())]
-        return {"input_ids": [ids]}
+    def __call__(
+        self,
+        texts: str | list[str],
+        *,
+        truncate: bool = False,
+        max_length: int | None = None,
+    ) -> dict:
+        batch = [texts] if isinstance(texts, str) else list(texts)
+        self.texts.extend(batch)
+        rows = [self._row(text) for text in batch]
+        if truncate and max_length is not None:
+            rows = [row[:max_length] for row in rows]
+        width = max(len(row) for row in rows)
+        ids = [row + [0] * (width - len(row)) for row in rows]
+        mask = [[1] * len(row) + [0] * (width - len(row)) for row in rows]
+        return {"input_ids": ids, "attention_mask": mask}
+
+    def _row(self, text: str) -> list[int]:
+        pattern = r"""[a-z0-9]+(?:'[a-z0-9]+)?|-"""
+        return [self._id(tok) for tok in re.findall(pattern, text.lower())]
 
 
 class _ScriptedModel:
@@ -716,6 +755,7 @@ class _ScriptedModel:
 
     def __init__(self, vocab: int = 64) -> None:
         self.preferred_final: set[int] = set()
+        self.poison_row: int | None = None
         self.vocab = vocab
         self.seen_ids: list[list[int]] = []
 
@@ -728,7 +768,49 @@ class _ScriptedModel:
             nxt = ids[i + 1]
             row[nxt] = 6.0 if (i == len(ids) - 2 and nxt in self.preferred_final) else 0.5
             rows.append(row)
+        if self.poison_row is not None:
+            rows[self.poison_row] = [math.nan] * len(rows[self.poison_row])
         return rows
+
+
+class _ScriptedRuntime:
+    """The runtime seam, scripted per test: tokenizer and model edges only.
+
+    HFModel must call encode/logits/loss and nothing else, so this runtime
+    runs the whole adapter offline with no transformers and no private
+    patching; it fails loudly if a path it was not scripted for is taken.
+    """
+
+    def __init__(
+        self,
+        tokenizer: _FakeTokenizer,
+        model: _ScriptedModel | None = None,
+        loss_value: float | None = None,
+        max_length: int | None = None,
+    ) -> None:
+        self._tokenizer = tokenizer
+        self._model = model
+        self._loss_value = loss_value
+        self.max_length = max_length
+        self.encode_calls: list[tuple[list[str], bool]] = []
+        self.loss_calls: list[tuple[list[list[int]], list[list[int]], list[list[int]]]] = []
+
+    def encode(self, texts, *, truncate: bool = False):
+        batch = [texts] if isinstance(texts, str) else list(texts)
+        self.encode_calls.append((batch, truncate))
+        enc = self._tokenizer(batch, truncate=truncate, max_length=self.max_length)
+        return enc["input_ids"], enc["attention_mask"]
+
+    def logits(self, ids):
+        if self._model is None:
+            raise AssertionError("scripted runtime has no model for logits")
+        return self._model(ids)
+
+    def loss(self, input_ids, attention_mask, labels):
+        self.loss_calls.append((input_ids, attention_mask, labels))
+        if self._loss_value is None:
+            raise AssertionError("scripted runtime has no scripted loss")
+        return self._loss_value
 
 
 def _mean_logp_from_logits(logits: list[list[float]], ids: list[int]) -> float:
@@ -742,25 +824,19 @@ def _mean_logp_from_logits(logits: list[list[float]], ids: list[int]) -> float:
     return total / (len(ids) - 1)
 
 
-def _hf_with_stubs(
-    monkeypatch,
-    preferred_final: set[int] | None = None,
-    vocab: int = 64,
-):
-    """HFModel with the tokenizer and model edges replaced by fakes.
+def _hf_with_stubs(preferred_final: set[int] | None = None, vocab: int = 64):
+    """HFModel with the runtime injected: a scripted tokenizer and model.
 
-    torch/transformers are unavailable, so the two edges that need them are
-    stubbed; everything between them (encoding, the pure log-prob math, the
-    subtraction, ranking, the corpus denominator) is the real code.
+    No monkeypatching of HFModel privates — the runtime is the public
+    constructor argument, so everything between the edges (encoding, the pure
+    log-prob math, the subtraction, ranking, the corpus denominator) is the
+    real adapter code.
     """
     tok = _FakeTokenizer()
     model = _ScriptedModel(vocab)
     if preferred_final is not None:
         model.preferred_final = preferred_final
-    hf = HFModel("x/y")
-    monkeypatch.setattr(HFModel, "_load", lambda self: None)
-    hf._tok = tok
-    hf._logits = lambda ids: model(ids)
+    hf = HFModel("x/y", runtime=_ScriptedRuntime(tok, model))
     return hf, tok, model
 
 
@@ -768,7 +844,7 @@ def test_hf_score_continuation_scores_option_question_and_pair(monkeypatch):
     """The core policy scores the option alone (to let the adapter decide
     wordlessness), then the question, then the pair — three tokenizations of
     raw strings, no token-list join and re-tokenize, no second tokenizer."""
-    hf, tok, model = _hf_with_stubs(monkeypatch)
+    hf, tok, model = _hf_with_stubs()
     question, option = "Which token standard?", "ERC-20"
 
     opt_ids = tok(option)["input_ids"][0]
@@ -790,7 +866,7 @@ def test_hf_score_continuation_scores_option_question_and_pair(monkeypatch):
 
 
 def test_hf_best_option_ranks_by_continuation_gain(monkeypatch):
-    hf, tok, model = _hf_with_stubs(monkeypatch)
+    hf, tok, model = _hf_with_stubs()
     question = "Which token standard?"
     # Two-token options: HF's causal seam refuses single-token sequences, and
     # the new policy scores the option alone, so a one-token option is
@@ -814,53 +890,56 @@ def test_hf_best_option_ranks_by_continuation_gain(monkeypatch):
     assert score == pytest.approx(expected[pred], abs=1e-12)
 
 
-class _FakeBatchTokenizer:
-    """Pads a batch of word tokens; stands in for the HF tokenizer."""
-
-    pad_token = 0
-    eos_token = 2
-
-    def __init__(self, vocab: dict[str, int]) -> None:
-        self.vocab = vocab
-
-    def __call__(self, texts, **kwargs) -> dict:
-        rows = [[self.vocab[tok] for tok in text.split()] for text in texts]
-        width = max(len(row) for row in rows)
-        ids = [row + [0] * (width - len(row)) for row in rows]
-        mask = [[1] * len(row) + [0] * (width - len(row)) for row in rows]
-        return {"input_ids": ids, "attention_mask": mask}
-
-
-def test_hf_corpus_denominator_excludes_padding(monkeypatch):
+def test_hf_corpus_denominator_excludes_padding():
     """The reported token count is the loss denominator: pads are masked in
     the labels and the causal shift drops one position per sequence."""
-    from pocket_eval.backends import HFModel, masked_labels, shifted_token_count
+    from pocket_eval.backends import HFModel, shifted_token_count
 
-    tok = _FakeBatchTokenizer({"a": 1, "b": 2, "c": 3, "d": 4, "e": 5})
-    hf = HFModel("x/y")
-    monkeypatch.setattr(HFModel, "_load", lambda self: None)
-    hf._tok = tok
-    seen: dict = {}
-
-    def fake_model_loss(input_ids, attention_mask, labels):
-        seen["input_ids"] = input_ids
-        seen["attention_mask"] = attention_mask
-        seen["labels"] = labels
-        return 2.5
-
-    monkeypatch.setattr(hf, "_model_loss", fake_model_loss)
+    runtime = _ScriptedRuntime(_FakeTokenizer(), loss_value=2.5)
+    hf = HFModel("x/y", runtime=runtime)
 
     score = hf.score_corpus(["a b c", "d e"])
 
-    assert seen["input_ids"] == [[1, 2, 3], [4, 5, 0]]
-    assert seen["attention_mask"] == [[1, 1, 1], [1, 1, 0]]
-    assert seen["labels"] == masked_labels(seen["input_ids"], seen["attention_mask"])
-    assert seen["labels"] == [[1, 2, 3], [4, 5, -100]]
+    assert runtime.loss_calls == [
+        ([[1, 2, 3], [4, 5, 0]], [[1, 1, 1], [1, 1, 0]], [[1, 2, 3], [4, 5, -100]])
+    ]
     # 3 non-pad shifted positions: the first token of each row is dropped by
     # the causal shift and the pad is ignored. attention_mask.sum() would be
     # 5; counting pads would be 6.
-    assert score.tokens == shifted_token_count(seen["labels"]) == 3
+    assert score.tokens == shifted_token_count([[1, 2, 3], [4, 5, -100]]) == 3
     assert score.perplexity == pytest.approx(math.exp(2.5))
+
+
+def test_hf_corpus_truncates_and_score_text_does_not():
+    """Corpus batches are capped at max_length; a single context is not
+    truncated (score_text has always tokenized the whole string)."""
+    runtime = _ScriptedRuntime(
+        _FakeTokenizer(), model=_ScriptedModel(), loss_value=math.log(2.0), max_length=4
+    )
+    hf = HFModel("x/y", runtime=runtime, max_length=4)
+
+    hf.score_text("a b c d e")
+    score = hf.score_corpus(["a b c d e f"])
+
+    assert runtime.encode_calls == [(["a b c d e"], False), (["a b c d e f"], True)]
+    # the corpus call was capped at 4 tokens, then padded to a batch width;
+    # the causal shift drops one position, so the denominator is 3
+    assert runtime.loss_calls == [([[1, 2, 3, 4]], [[1, 1, 1, 1]], [[1, 2, 3, 4]])]
+    assert score.tokens == 3
+    assert score.perplexity == pytest.approx(2.0)
+
+
+def test_hf_model_construction_is_lazy(monkeypatch):
+    """Building the default backend must not import transformers/torch; the
+    runtime loads on the first encode/logits/loss call."""
+    import sys
+
+    monkeypatch.delitem(sys.modules, "transformers", raising=False)
+    monkeypatch.delitem(sys.modules, "torch", raising=False)
+    hf = HFModel("x/y")
+    assert hf.name == "x/y"
+    assert "transformers" not in sys.modules
+    assert "torch" not in sys.modules
 
 
 # ------------------------------------------------- continuation-gain policy (core)
@@ -1072,7 +1151,7 @@ def test_hf_single_token_option_is_unscoreable_not_a_zero(monkeypatch):
     """HF refuses sequences shorter than two tokens as a causal LM, so a
     single-token option is UnscoreableText and the policy yields -inf rather
     than a stand-in gain (origin/main scored single tokens)."""
-    hf, _, _ = _hf_with_stubs(monkeypatch)
+    hf, _, _ = _hf_with_stubs()
     assert hf.score_continuation("Which token standard?", "hi") == -math.inf
 
 
@@ -1083,7 +1162,7 @@ def test_answer_question_raises_when_every_option_is_unscoreable(monkeypatch):
     raise PerplexityError and let run_eval fail loudly."""
     from pocket_eval.core import answer_question
 
-    hf, _, _ = _hf_with_stubs(monkeypatch)
+    hf, _, _ = _hf_with_stubs()
     with pytest.raises(PerplexityError, match="unscoreable"):
         answer_question("hi", ("hi", "hey"), hf.score_text)
 
@@ -1113,24 +1192,16 @@ def test_ngram_score_text_raises_unscoreable_for_tokenless_text():
         LM.perplexity("...")  # public perplexity keeps the base-class contract
 
 
-def test_hf_nan_logprob_propagates_not_unscoreable(monkeypatch):
+def test_hf_nan_logprob_propagates_not_unscoreable():
     """A non-finite log-probability is a real model anomaly, not an
     unanswerable option: it must escape score_text and
     continuation_gain/answer_question as plain PerplexityError instead of
     becoming -inf or the option-only fallback."""
-    hf, _, _ = _hf_with_stubs(monkeypatch)
-    real_logits = hf._logits
-
-    def nan_logits(ids):
-        rows = real_logits(ids)
-        rows[0] = [math.nan] * len(rows[0])
-        return rows
-
-    monkeypatch.setattr(hf, "_logits", nan_logits)
+    model = _ScriptedModel()
+    model.poison_row = 0
+    hf = HFModel("x/y", runtime=_ScriptedRuntime(_FakeTokenizer(), model))
     with pytest.raises(PerplexityError) as excinfo:
-        answer_question(
-            "Which token standard?", ("alpha one", "beta two"), hf.score_text
-        )
+        answer_question("Which token standard?", ("alpha one", "beta two"), hf.score_text)
     assert type(excinfo.value) is PerplexityError
 
 
@@ -1139,7 +1210,7 @@ def test_score_text_refuses_a_one_token_sequence(monkeypatch):
     seam refuses it with UnscoreableText (a PerplexityError) instead of a
     stand-in. The ngram adapter scores a single token through its unigram
     (see below)."""
-    hf, _, _ = _hf_with_stubs(monkeypatch)
+    hf, _, _ = _hf_with_stubs()
     with pytest.raises(UnscoreableText) as excinfo:
         hf.score_text("hi")
     assert isinstance(excinfo.value, PerplexityError)
@@ -1182,7 +1253,7 @@ def test_ngram_empty_question_multi_token_option_still_option_mean():
 
 
 def test_hf_score_text_is_mean_logprob_of_raw_text(monkeypatch):
-    hf, tok, model = _hf_with_stubs(monkeypatch)
+    hf, tok, model = _hf_with_stubs()
     text = "Which token standard?"
     ids = tok(text)["input_ids"][0]
     assert hf.score_text(text) == pytest.approx(
@@ -1195,7 +1266,7 @@ def test_both_adapters_answer_through_core_answer_question(monkeypatch):
     score_text — the same policy, two tokenizers."""
     from pocket_eval.core import answer_question
 
-    hf, _, _ = _hf_with_stubs(monkeypatch, vocab=4096)
+    hf, _, _ = _hf_with_stubs(vocab=4096)
     for adapter in (LM, hf):
         for it in ITEMS[:4]:
             pred, score = adapter.answer(it.question, it.options)
@@ -1211,7 +1282,7 @@ def test_empty_edges_are_one_policy_for_both_adapters(monkeypatch):
     and HF adapters alike (the two copies used to disagree here)."""
     from pocket_eval.core import continuation_gain
 
-    hf, _, _ = _hf_with_stubs(monkeypatch)
+    hf, _, _ = _hf_with_stubs()
     for adapter in (LM, hf):
         assert (
             continuation_gain(adapter.score_text, "Which token standard?", "")
@@ -1230,7 +1301,7 @@ def test_short_question_gets_no_fake_zero_stand_in(monkeypatch):
     returns the real difference of means."""
     from pocket_eval.core import continuation_gain
 
-    hf, _, _ = _hf_with_stubs(monkeypatch)
+    hf, _, _ = _hf_with_stubs()
     option = "ERC-20 is a token standard"
     assert continuation_gain(hf.score_text, "hi", option) == pytest.approx(
         hf.score_text(option), abs=1e-12
@@ -1260,7 +1331,7 @@ def test_both_adapters_delegate_scoring_to_core(monkeypatch):
 
     monkeypatch.setattr(backends, "answer_question", spy_answer_question)
     monkeypatch.setattr(core, "continuation_gain", spy_gain)
-    hf, _, _ = _hf_with_stubs(monkeypatch, vocab=4096)
+    hf, _, _ = _hf_with_stubs(vocab=4096)
 
     LM.answer("Which token standard?", ("alpha one", "beta two", "gamma three", "delta four"))
     hf.answer("Which token standard?", ("alpha one", "beta two", "gamma three", "delta four"))
